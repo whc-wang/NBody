@@ -514,8 +514,8 @@ void GLView::applyPreset(int which) {
   }
   sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), (int)x.size());
   sim::zero_momentum();
-  printf("PRESET %d bodies=%zu\n", which, x.size());   // 供脚本化验证粒子数
-  fflush(stdout);
+  fprintf(stderr, "PRESET %d bodies=%zu\n", which, x.size());   // 供脚本化验证粒子数 (stderr: 不污染 --stdout 存档管道)
+  fflush(stderr);
   if (g_boundSlider) g_boundSlider->setValue(boundToSlider(P->bound));
 }
 
@@ -785,9 +785,10 @@ static float g_benchZoom = 1.f;
 
 /* ---------------- 存档/读档 ---------------- */
 // 保存一行日志: SAVE <目标> ok/FAILED n=<天体数> days=<模拟天数> bytes=<字节>
-static void do_save(const char* path) {
+// fromUi: GUI 按钮触发 — 忽略 --stdout (二进制不能喷终端), 并刷新统计标签反馈
+static void do_save(const char* path, bool fromUi = false) {
   sim::sim_set_days((int)lround(g_simDays));
-  if (g_stdout) {
+  if (g_stdout && !fromUi) {
     // 二进制走 stdout; 日志行走 stderr, 避免污染数据流
     int days = sim::save_state(stdout);
     fflush(stdout);
@@ -1038,15 +1039,27 @@ int main(int argc, char** argv) {
   auto* bSave = new QPushButton(QString::fromUtf8("保存"), panel);
   auto* bLoad = new QPushButton(QString::fromUtf8("导入"), panel);
   btns->addWidget(bSave); btns->addWidget(bLoad);
-  QObject::connect(bSave, &QPushButton::clicked, []() { do_save(nullptr); });
+  QObject::connect(bSave, &QPushButton::clicked, [panel]() {
+    do_save(nullptr, true);
+    if (g_stats) g_stats->setText(QString::fromUtf8("已保存 nbody.save"));
+  });
   QObject::connect(bLoad, &QPushButton::clicked, [panel]() {
     QString fn = QFileDialog::getOpenFileName(panel, QString::fromUtf8("导入存档"), QString(),
                                               QString::fromUtf8("NBody 存档 (*.save);;所有文件 (*)"));
     if (fn.isEmpty()) return;
     FILE* fp = fopen(fn.toUtf8().constData(), "rb");
-    if (!fp) { printf("LOAD %s FAILED (cannot open)\n", fn.toUtf8().constData()); fflush(stdout); return; }
+    if (!fp) {
+      fprintf(stderr, "LOAD %s FAILED (cannot open)\n", fn.toUtf8().constData()); fflush(stderr);
+      if (g_stats) g_stats->setText(QString::fromUtf8("导入失败: 无法打开文件"));
+      return;
+    }
+    int before = sim::count();
     do_load(fp, fn.toUtf8().constData());
     fclose(fp);
+    if (g_stats)
+      g_stats->setText(sim::count() != before
+          ? QString::fromUtf8("已导入 %1 个天体").arg(sim::count())
+          : QString::fromUtf8("导入失败: 格式错误"));
   });
 
   dbg_phase("buttons-row");
