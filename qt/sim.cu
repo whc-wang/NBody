@@ -199,18 +199,27 @@ __global__ void k_flags_head(int* rankL, int* btot, const uint32_t* keysA, int s
   if (threadIdx.x == 0) btot[blockIdx.x] = agg;
 }
 // cub BlockScan 的 items 按 blocked 顺序: 用 threadIdx*IT + k 取数
+// 对 btot[0..nb) 做全局 exclusive scan → boff, 并求总和 → d_total。
+// 原版单 block 1024 线程 × IT=8 只覆盖 8192 个元素; nb 更大时 (粒子数 > 2^21) 必须分块
+// 串行累加 carry, 否则 boff 高段与总和错误 → 下游 rank/starts 全乱 (大粒子数崩溃根因)。
 __global__ void k_block_off(int* boff, int* d_total, const int* btot, int nb) {
   typedef cub::BlockScan<int, 1024> BS;
   __shared__ typename BS::TempStorage tmp;
   const int IT = 8;
-  int v[IT];
-  #pragma unroll
-  for (int k = 0; k < IT; k++) { int idx = threadIdx.x * IT + k; v[k] = (idx < nb) ? btot[idx] : 0; }
-  int agg = 0;
-  BS(tmp).ExclusiveSum(v, v, agg);
-  #pragma unroll
-  for (int k = 0; k < IT; k++) { int idx = threadIdx.x * IT + k; if (idx < nb) boff[idx] = v[k]; }
-  if (threadIdx.x == 0 && d_total) *d_total = agg;
+  const int CHUNK = 1024 * IT;
+  int carry = 0;   // 跨块累计前缀 (BlockScan 的 agg 块内一致, carry 亦一致)
+  for (int base = 0; base < nb; base += CHUNK) {
+    int v[IT];
+    #pragma unroll
+    for (int k = 0; k < IT; k++) { int idx = base + threadIdx.x * IT + k; v[k] = (idx < nb) ? btot[idx] : 0; }
+    int agg = 0;
+    BS(tmp).ExclusiveSum(v, v, agg);
+    #pragma unroll
+    for (int k = 0; k < IT; k++) { int idx = base + threadIdx.x * IT + k; if (idx < nb) boff[idx] = v[k] + carry; }
+    carry += agg;
+    __syncthreads();   // 复用 TempStorage 前同步
+  }
+  if (threadIdx.x == 0 && d_total) *d_total = carry;
 }
 __global__ void k_starts(const int* rankL, const int* boff, const uint32_t* keysA, int shift,
                          int* rank, int* starts, int m, int* d_nNodes) {
@@ -299,7 +308,12 @@ __global__ void k_flags_compact(int* rankL, int* btot, const uint32_t* keysIn, c
     uint32_t prev = (i == 0) ? 0xFFFFFFFFu : (keysIn[i - 1] >> shift);
     int head = (i == 0 || cur != prev) ? 1 : 0;
     int g = rank[i] + head - 1;
-    alive = (starts[g + 1] - starts[g] > 1) ? 1 : 0;
+    if (g < 0) {   // DBG: 捕获 g=-1 现场
+      printf("DBG compact: i=%d m=%d shift=%d rank[i]=%d head=%d g=%d cur_key=%08x prev_key=%08x\n",
+             i, m, shift, rank[i], head, g, cur, prev);
+    }
+    if (g >= 0)
+      alive = (starts[g + 1] - starts[g] > 1) ? 1 : 0;
   }
   int excl = 0, agg = 0;
   BS(tmp).ExclusiveSum(alive, excl, agg);
