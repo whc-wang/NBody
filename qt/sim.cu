@@ -72,7 +72,9 @@ struct BHTree {
     M(&parA[0], N * 4); M(&parA[1], N * 4);
     M(&idx, N * 4); M(&idx2, N * 4);
     M(&rank, N * 4); M(&rankL, N * 4); M(&rankL2, N * 4);
-    M(&starts, (size_t)(N + 1) * 4);
+    // starts 需容纳 d_nNodes 个组的边界 + 哨兵: 深层 (大 N 自适应树深) 节点数可超 N,
+    // 且 k_flags_compact 读 starts[g+1] (g=m-1)、k_make_link 读 starts[g-4..g] 都可能越界
+    M(&starts, (size_t)(maxNodes + 8) * 4);
     M(&gAlive, N * 4); M(&gRank, N * 4);
     int nb = (N + SBLK - 1) / SBLK + 1;
     M(&btot, nb * 4); M(&boffA, nb * 4); M(&boffB, nb * 4); M(&boffC, nb * 4);
@@ -81,6 +83,7 @@ struct BHTree {
     CK(cudaMallocHost(&h_lev, sizeof(int2) * BHTree::LEV_CAP));
     M(&nF, (size_t)maxNodes * 16); M(&nC, (size_t)maxNodes * 8);
     M(&levInfo, sizeof(int2) * BHTree::LEV_CAP);
+    CK(cudaMemset(starts, 0, (size_t)(maxNodes + 8) * 4));   // 哨兵: 未写区域读 0 不越界
   }
   void freeAll() {
     for (void** p : {(void**)&keys, (void**)&keysS, (void**)&order, (void**)&orderS,
