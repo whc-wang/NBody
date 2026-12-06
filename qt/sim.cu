@@ -761,6 +761,18 @@ void bh_accel(int n, float g, float eps2) {
 
 namespace sim {
 
+long long engine_max_bodies() {
+  cudaFree(0);   // 确保上下文建立, cudaMemGetInfo 才有效
+  size_t freeB = 0, totalB = 0;
+  if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) return 2LL * 1024 * 1024;   // 回退旧默认
+  // 每体占用估算 (字节): 状态+双缓冲+加速度 48 + BH 树 ~200 + merge 累加器 48 + CUB 排序临时 ~20 ≈ 316, 取 350 留余量
+  const long long PER_BODY = 350;
+  long long cap = (long long)((double)freeB * 0.85) / PER_BODY;
+  if (cap < 65536) cap = 65536;
+  if (cap > 64LL * 1024 * 1024) cap = 64LL * 1024 * 1024;   // 整数安全上限
+  return cap;
+}
+
 void init(int maxN) {
   g_maxN = maxN;
   // 自适应树深: 天体越多, 结构形成后局部密度越高, 浅树的最深层叶子会爆炸

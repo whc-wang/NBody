@@ -80,8 +80,9 @@ static QWidget* g_win = nullptr;          // 主窗口 (供无窗口模式判断
 static bool g_loadFailed = false;         // --load-from 失败标记 (启动后检查退出)
 static bool g_fromStdin = false;          // --load-from 是否来自 stdin (全局, 避免 lambda 捕获异常)
 static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
-static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块可选 1e3~1e5)
+static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
+static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 static int g_benchN = 0;
 static double g_benchSecs = 0;
 
@@ -177,9 +178,9 @@ static float sliderToMass(int t) { return 2.f * powf(10.f, (t / 100.f) * log10f(
 // 空间边界: 10..1000 对数映射
 static float sliderToBound(int t) { return 10.f * powf(100.f, t / 100.f); }
 static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) / 10.f) / logf(100.f) * 100.f); }
-// 星云粒子数: 1e3..1e6 对数映射 (上限受 sim::init 的 2M 容量约束)
-static float sliderToNebulaN(int t) { return 1000.f * powf(1000.f, t / 100.f); }
-static int nebulaNToSlider(float n) { return (int)lroundf(logf(std::max(1000.f, n) / 1000.f) / logf(1000.f) * 100.f); }
+// 星云粒子数: 1e3..g_nebulaMax 对数映射 (上限 = 引擎显存估算的最大容量, main 里更新)
+static float sliderToNebulaN(int t) { return 1000.f * powf((float)g_nebulaMax / 1000.f, t / 100.f); }
+static int nebulaNToSlider(float n) { return (int)lroundf(logf(std::max(1000.f, n) / 1000.f) / logf((float)g_nebulaMax / 1000.f) * 100.f); }
 // 粒子密度 ρ: 0.01..100 对数映射 (ρ=1 为原版碰撞体积, 居中)
 static constexpr float RHO_MIN = 0.01f, RHO_MAX = 100.f;
 static float sliderToRho(int t) { return RHO_MIN * powf(RHO_MAX / RHO_MIN, t / 100.f); }
@@ -473,7 +474,7 @@ void GLView::applyPreset(int which) {
     }
   } else {                     // 星云 (粒子数由滑块决定, 1e3~1e6)
     P->eps = 0.06f; P->bound = 50.f;   // 星云仍用较小边界, 保持 BH 包围盒紧凑
-    int n = std::max(1000, std::min(1000000, g_nebulaN));
+    int n = std::max(1000, std::min((int)g_nebulaMax, g_nebulaN));
     const float MTOT = 280.f;
     struct P3 { float r, a, m; };
     std::vector<P3> it(n);
@@ -829,7 +830,7 @@ static void print_help() {
     "  --load-from [file]    从 file 读档; 未指定文件时从 stdin 读\n"
     "\n模拟:\n"
     "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 (默认 0)\n"
-    "  --nebula N            星云预设粒子数 1e3~1e6 (默认 6000)\n"
+    "  --nebula N            星云预设粒子数 1e3~引擎上限 (默认 6000, 支持 1e7 写法)\n"
     "  --add N               追加 N 个盘面粒子\n"
     "  --rho F               粒子密度 (碰撞/渲染半径 r=k·∛(m/ρ))\n"
     "  --light-merge         轻粒子也参与碰撞合并\n"
@@ -883,7 +884,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--no-autospeed")) g_noautospeed = true;
     if (!strcmp(argv[i], "--light-merge")) g_lightmerge = true;
     if (!strcmp(argv[i], "--rho") && i + 1 < argc) g_rho = (float)atof(argv[i+1]);
-    if (!strcmp(argv[i], "--nebula") && i + 1 < argc) g_nebulaN = atoi(argv[i+1]);
+    if (!strcmp(argv[i], "--nebula") && i + 1 < argc) g_nebulaN = (int)lround(atof(argv[i+1]));   // 支持 1e7 科学计数法
     if (!strcmp(argv[i], "--no-window")) g_nowindow = true;
     if (!strcmp(argv[i], "--save") && i + 1 < argc) g_saveAt = atof(argv[i+1]);
     if (!strcmp(argv[i], "--loop-save") && i + 1 < argc) g_loopSave = atof(argv[i+1]);
@@ -899,7 +900,12 @@ int main(int argc, char** argv) {
 
   QApplication app(argc, argv);
   dbg_phase("qapp-created");
-  sim::init(g_bench || g_nowindow ? std::max(g_benchN, 65536) : 2097152);
+  // 容量 = 引擎支持的最大粒子数 (按空闲显存估算), 不再是固定 2M
+  g_nebulaMax = (int)std::min<long long>(sim::engine_max_bodies(), 100000000LL);
+  int capN = g_bench ? std::max(g_benchN, 65536)
+           : g_nowindow ? std::max((long long)g_nebulaN, 65536LL)   // 无窗口: 覆盖 --nebula 请求量
+           : (long long)g_nebulaMax;
+  sim::init((int)capN);
   dbg_phase("sim-init");
 
   // --load-from: 读档。文件: singleShot(0) 即可。

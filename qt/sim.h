@@ -16,6 +16,8 @@ struct Stats {
 
 void init(int maxN);
 void shutdown();
+// 引擎支持的最大粒子数: 按空闲显存与每体内存占用估算 (状态数组+BH树+合并累加器+排序临时)
+long long engine_max_bodies();
 
 void clear();
 // 批量追加天体 (一次拷贝, 星云团用); 返回实际添加数
