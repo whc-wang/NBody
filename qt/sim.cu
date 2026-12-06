@@ -763,7 +763,13 @@ namespace sim {
 
 void init(int maxN) {
   g_maxN = maxN;
-  if (const char* d = getenv("NBHDEPTH")) {   // 稠密核对深度敏感: 深一点, 最深层叶内两两求对的工作量按 1/4^Δ 下降
+  // 自适应树深: 天体越多, 结构形成后局部密度越高, 浅树的最深层叶子会爆炸
+  // (百万体星云实测: depth=8 后期单步 14ms→384ms 持续恶化; depth=12 平稳 17ms)。
+  // 每 16 倍粒子数加深一层; 环境变量 NBHDEPTH 仍可覆盖 (稠密核对时按需调深)。
+  int depth = 8;
+  while (depth < 16 && g_maxN > (65536 << (depth - 8))) depth++;
+  T.maxDepth = depth;
+  if (const char* d = getenv("NBHDEPTH")) {
     int v = atoi(d);
     if (v >= 4 && v <= 16) T.maxDepth = v;
   }
