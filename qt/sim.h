@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdio>
 
 // CUDA N 体物理 + 渲染缓冲 (供 Qt/GL 使用)
 // 世界坐标: 屏幕高度对应 2/zoom 个世界单位
@@ -47,6 +48,12 @@ bool light_merge();
 // 粒子密度 ρ: 碰撞半径 r = 0.0032·∛(m/ρ)。ρ 越大同质量半径越小, ρ=1 为原版表现。
 void set_rho(float rho);
 float rho();
+
+// 二进制存档 (小端): 魔数 NBSV + 版本 + 天数 + 每体 (x,y,vx,vy,m) float32
+// 返回写入/读出的天数, 失败返回 -1
+void sim_set_days(int days);   // 主机侧把模拟天数喂给存档层
+int save_state(FILE* fp);
+int load_state(FILE* fp);
 
 // 测试钩子: 单独跑一次碰撞合并, 并把状态拷回主机做数值核对
 void merge_once();

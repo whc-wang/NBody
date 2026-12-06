@@ -17,7 +17,10 @@
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QImage>
+#include <QFileDialog>
 #include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -65,6 +68,17 @@ static bool g_noautospeed = false; // 关闭自动限速 (默认开启)
 static bool g_lightmerge = false;  // 轻粒子 (星云) 是否参与碰撞合并 (命令行初值, UI 可切换)
 static float g_rho = 1.0f;         // 粒子密度: 碰撞半径 r=0.0032·∛(m/ρ), ρ=1 为原版
 static float g_lastLimiter = 1.f;  // 最近一帧的限速系数, 供 HUD 显示
+// ---- 存档/读档 ----
+static bool g_nowindow = false;   // 无窗口模式 (配合 --save/--loop-save 脚本化)
+static double g_saveAt = -1;      // --save t: t 秒后保存一次
+static double g_loopSave = -1;    // --loop-save t: 每隔 t 秒保存
+static bool g_stdout = false;     // 保存内容打到 stdout 而非文件
+static const char* g_saveFile = nullptr;   // 默认存档路径 (nbody.save)
+static const char* g_loadFrom = nullptr;   // --load-from 文件 (缺省 stdin)
+static double g_simDays = 0;              // 累计模拟天数 (写入存档)
+static QWidget* g_win = nullptr;          // 主窗口 (供无窗口模式判断)
+static bool g_loadFailed = false;         // --load-from 失败标记 (启动后检查退出)
+static bool g_fromStdin = false;          // --load-from 是否来自 stdin (全局, 避免 lambda 捕获异常)
 static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块可选 1e3~1e5)
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
@@ -627,6 +641,7 @@ void GLView::paintGL() {
     float d = (float)(total / sub);
     for (int s = 0; s < sub; s++) sim::step(d, P->g, P->eps);
     sim::remove_outside(P->bound);
+    g_simDays += total;
   }
   sim::Stats st = sim::stats();
 
@@ -765,10 +780,89 @@ static QSlider* mkSlider(QWidget* parent, int lo, int hi, int val, QGridLayout* 
 
 static float g_benchZoom = 1.f;
 
+/* ---------------- 存档/读档 ---------------- */
+// 保存一行日志: SAVE <目标> ok/FAILED n=<天体数> days=<模拟天数> bytes=<字节>
+static void do_save(const char* path) {
+  sim::sim_set_days((int)lround(g_simDays));
+  if (g_stdout) {
+    // 二进制走 stdout; 日志行走 stderr, 避免污染数据流
+    int days = sim::save_state(stdout);
+    fflush(stdout);
+    fprintf(stderr, "SAVE stdout %s n=%d days=%d bytes=%ld\n", days >= 0 ? "ok" : "FAILED",
+            sim::count(), (int)lround(g_simDays), days >= 0 ? (long)(12 + (long)sim::count() * 20) : 0L);
+    fflush(stderr);
+    return;
+  }
+  const char* p = (path && *path) ? path : "nbody.save";
+  FILE* fp = fopen(p, "wb");
+  if (!fp) { fprintf(stderr, "SAVE %s FAILED (cannot open)\n", p); fflush(stderr); return; }
+  int days = sim::save_state(fp);
+  fclose(fp);
+  fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, days >= 0 ? "ok" : "FAILED",
+          sim::count(), (int)lround(g_simDays), days >= 0 ? (long)(12 + (long)sim::count() * 20) : 0L);
+  fflush(stderr);
+}
+
+// 从已打开的流读档; srcDesc 仅用于日志
+static void do_load(FILE* fp, const char* srcDesc) {
+  int days = sim::load_state(fp);
+  if (days < 0) { fprintf(stderr, "LOAD %s FAILED (bad format)\n", srcDesc); fflush(stderr); return; }
+  g_simDays = days;
+  fprintf(stderr, "LOAD %s ok n=%d days=%d\n", srcDesc, sim::count(), days);
+  fflush(stderr);
+}
+
+static void print_help() {
+  printf(
+    "N 体引力沙盘 · Qt + CUDA\n"
+    "用法: nbodyqt [选项]\n"
+    "\n帮助:\n"
+    "  -h, --help, -?        显示本帮助\n"
+    "\n窗口:\n"
+    "  --no-window           无窗口模式 (只跑物理, 配合 --save/--loop-save 脚本化)\n"
+    "\n存档 (二进制 NBSV 格式):\n"
+    "  --save t              t 秒后自动保存到 nbody.save; 无窗口时保存后退出\n"
+    "  --loop-save t         每隔 t 秒自动保存一次\n"
+    "  --stdout              把存档内容打印到 stdout 而非写文件\n"
+    "  --load-from [file]    从 file 读档; 未指定文件时从 stdin 读\n"
+    "\n模拟:\n"
+    "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 (默认 0)\n"
+    "  --nebula N            星云预设粒子数 1e3~1e6 (默认 6000)\n"
+    "  --add N               追加 N 个盘面粒子\n"
+    "  --rho F               粒子密度 (碰撞/渲染半径 r=k·∛(m/ρ))\n"
+    "  --light-merge         轻粒子也参与碰撞合并\n"
+    "\n渲染/基准:\n"
+    "  --bench N 秒          基准模式: N 粒子跑指定秒数后输出统计并退出\n"
+    "  --nophys              基准时冻结物理只测渲染\n"
+    "  --staging             禁用 CUDA-GL 互操作, 用 staging 拷贝\n"
+    "  --sprite              用精灵纹理代替解析辉光\n"
+    "  --quad F              光晕四边形倍率 (0=自动)\n"
+    "  --rscale F            拖尾 FBO 分辨率倍率\n"
+    "  --zoom F              基准模式初始缩放\n"
+    "  --nocull              禁用视口外裁剪\n"
+    "  --oldglow             旧版辉光剖面\n"
+    "  --png 路径            运行 1.5s 后截屏保存并退出\n"
+    "  --prevexact           轨迹预览用逐体精确 (不走 BH 树)\n"
+    "  --invert-wheel        反转滚轮方向\n"
+    "  --invert-pan          反转左键平移方向\n"
+    "  --no-autospeed        关闭自动限速\n");
+  fflush(stdout);
+}
+
 int main(int argc, char** argv) {
   dbg_install();
   dbg_phase("main-enter");
+  // --load-from 统一在预解析处理: QApplication 构造会消费/改写 argv, 文件参数必须
+  // 在其之前取出; 主循环里不再有 --load-from 分支 (两处并存会互相覆盖)
   for (int i = 1; i < argc; i++) {
+    if (!strcmp(argv[i], "--load-from")) {
+      if (i + 1 < argc && argv[i+1][0] != '-') g_loadFrom = argv[++i];
+      else g_loadFrom = "-";   // 无文件参数 → stdin
+    }
+  }
+
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "-?")) { print_help(); return 0; }
     if (!strcmp(argv[i], "--bench") && i + 2 < argc) { g_bench = true; g_benchN = atoi(argv[i+1]); g_benchSecs = atof(argv[i+2]); }
     if (!strcmp(argv[i], "--staging")) g_staging = true;
     if (!strcmp(argv[i], "--sprite")) g_analytic = false;
@@ -788,6 +882,10 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--light-merge")) g_lightmerge = true;
     if (!strcmp(argv[i], "--rho") && i + 1 < argc) g_rho = (float)atof(argv[i+1]);
     if (!strcmp(argv[i], "--nebula") && i + 1 < argc) g_nebulaN = atoi(argv[i+1]);
+    if (!strcmp(argv[i], "--no-window")) g_nowindow = true;
+    if (!strcmp(argv[i], "--save") && i + 1 < argc) g_saveAt = atof(argv[i+1]);
+    if (!strcmp(argv[i], "--loop-save") && i + 1 < argc) g_loopSave = atof(argv[i+1]);
+    if (!strcmp(argv[i], "--stdout")) g_stdout = true;
   }
   QSurfaceFormat fmt;
   fmt.setVersion(3, 3);
@@ -799,11 +897,57 @@ int main(int argc, char** argv) {
 
   QApplication app(argc, argv);
   dbg_phase("qapp-created");
-  sim::init(g_bench ? std::max(g_benchN, 65536) : 2097152);
+  sim::init(g_bench || g_nowindow ? std::max(g_benchN, 65536) : 2097152);
   dbg_phase("sim-init");
+
+  // --load-from: 读档。文件: singleShot(0) 即可。
+  // stdin 管道: 对端进程可能尚未启动, 用 O_NONBLOCK + 轮询等待 (最多 5s):
+  // 有数据就读, 对端关闭(EOF)也结束; 避免固定延迟的竞态。
+  // 失败记录到 g_loadFailed, 在 app.exec() 后检查退出。
+  if (g_loadFrom) {
+    g_fromStdin = !strcmp(g_loadFrom, "-");
+    QTimer::singleShot(0, qApp, [&]() {
+      if (g_fromStdin) {
+        // 管道场景: 发送方可能尚未启动 (读端立即 EOF)。O_NONBLOCK + 轮询 (最多 5s):
+        // 读到数据 → 收入内存缓冲 → 经临时文件走统一读档路径; EOF 且无数据 → 失败。
+        int fd = fileno(stdin);
+        int fl = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        std::vector<char> buf;
+        bool eof = false;
+        for (int waitMs = 0; waitMs < 5000 && !eof; waitMs += 20) {
+          fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
+          struct timeval tv {0, 20000};
+          if (select(fd + 1, &rf, nullptr, nullptr, &tv) <= 0) continue;
+          char tmp[65536];
+          ssize_t got = read(fd, tmp, sizeof(tmp));
+          if (got > 0) buf.insert(buf.end(), tmp, tmp + got);
+          else if (got == 0) eof = true;
+        }
+        fcntl(fd, F_SETFL, fl);
+        if (buf.empty()) {
+          fprintf(stderr, "LOAD stdin FAILED (no data within 5s)\n"); fflush(stderr);
+          g_loadFailed = true;
+        } else {
+          FILE* tf = tmpfile();
+          if (!tf) { fprintf(stderr, "LOAD stdin FAILED (tmpfile)\n"); fflush(stderr); g_loadFailed = true; }
+          else { fwrite(buf.data(), 1, buf.size(), tf); rewind(tf); do_load(tf, "stdin"); fclose(tf); }
+        }
+      } else {
+        FILE* fp = fopen(g_loadFrom, "rb");
+        if (!fp) { fprintf(stderr, "LOAD %s FAILED (cannot open)\n", g_loadFrom); fflush(stderr); g_loadFailed = true; return; }
+        do_load(fp, g_loadFrom);
+        fclose(fp);
+      }
+      if (sim::count() == 0) { fprintf(stderr, "LOAD 后无天体, 退出\n"); fflush(stderr); g_loadFailed = true; qApp->quit(); }
+      // 无窗口 + 无保存计划: 读档即完成 (纯转换/验证用途)
+      else if (g_nowindow && g_saveAt <= 0 && g_loopSave <= 0) qApp->quit();
+    });
+  }
 
   Params P;
   QWidget win;
+  g_win = &win;
   win.setWindowTitle("N 体引力沙盘 · Qt + CUDA");
   win.setStyleSheet("QWidget { background:#0a1019; color:#cfd8ea; font-size:12px; }"
                     "QSlider::groove:horizontal { height:3px; background:#22314d; }"
@@ -875,6 +1019,21 @@ int main(int argc, char** argv) {
   });
   QObject::connect(bClear, &QPushButton::clicked, []() { sim::clear(); });
   QObject::connect(bMom, &QPushButton::clicked, []() { sim::zero_momentum(); });
+
+  // 保存 / 导入 (二进制 NBSV 格式)
+  auto* bSave = new QPushButton(QString::fromUtf8("保存"), panel);
+  auto* bLoad = new QPushButton(QString::fromUtf8("导入"), panel);
+  btns->addWidget(bSave); btns->addWidget(bLoad);
+  QObject::connect(bSave, &QPushButton::clicked, []() { do_save(nullptr); });
+  QObject::connect(bLoad, &QPushButton::clicked, [panel]() {
+    QString fn = QFileDialog::getOpenFileName(panel, QString::fromUtf8("导入存档"), QString(),
+                                              QString::fromUtf8("NBody 存档 (*.save);;所有文件 (*)"));
+    if (fn.isEmpty()) return;
+    FILE* fp = fopen(fn.toUtf8().constData(), "rb");
+    if (!fp) { printf("LOAD %s FAILED (cannot open)\n", fn.toUtf8().constData()); fflush(stdout); return; }
+    do_load(fp, fn.toUtf8().constData());
+    fclose(fp);
+  });
 
   dbg_phase("buttons-row");
   auto* wheelRow = new QHBoxLayout();
@@ -1009,7 +1168,7 @@ int main(int argc, char** argv) {
       sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), n);
       P.zoom = g_benchZoom; P.fade = 0.12f; P.bound = 30.f;
     });
-  } else {
+  } else if (!g_nowindow) {
     dbg_phase("applyPreset");
     view->applyPreset(g_preset);
     if (g_addN > 0) {
@@ -1029,8 +1188,29 @@ int main(int argc, char** argv) {
       qApp->quit();
     });
   }
-  win.show();
+  // ---- 无窗口模式 ----
+  // 不 show 窗口; QOpenGLWidget 未显示时也会渲染到 FBO (update() 触发 paintGL),
+  // 物理与渲染照常进行。未读档时先布置预设。
+  if (g_nowindow) {
+    if (!g_loadFrom && sim::count() == 0) view->applyPreset(g_preset);
+    QElapsedTimer st;
+    st.start();
+    bool loadDone = !g_loadFrom;   // 读档未完成前不启动保存计时 (避免存到空状态)
+    double nextLoopSave = g_loopSave > 0 ? g_loopSave : 1e300;
+    QObject::connect(timer, &QTimer::timeout, [&]() {
+      if (!loadDone) {
+        if (g_loadFailed) { qApp->quit(); return; }
+        if (sim::count() > 0 || !g_loadFrom) { loadDone = true; st.start(); }
+        else return;
+      }
+      double el = st.elapsed() * 1e-3;
+      if (g_loopSave > 0 && el >= nextLoopSave) { do_save(nullptr); nextLoopSave += g_loopSave; }
+      if (g_saveAt > 0 && el >= g_saveAt) { do_save(nullptr); qApp->quit(); }
+    });
+  } else {
+    win.show();
+  }
   int rc = app.exec();
   Q_UNUSED(rc);
-  return 0;
+  return g_loadFailed ? 1 : 0;
 }

@@ -839,6 +839,72 @@ void merge() {
 
 void merge_once() { merge(); }
 
+// ---------------- 二进制存档 ----------------
+// 布局 (小端): "NBSV" | int32 版本=1 | int32 天数 | n × 5 × float32 (x,y,vx,vy,m)
+// 天数由主机侧维护, 经 days_hint 传入以便存档记录
+static int g_days_hint = 0;
+void sim_set_days(int d) { g_days_hint = d; }
+
+int save_state(FILE* fp) {
+  char magic[4] = {'N', 'B', 'S', 'V'};
+  int ver = 1, days = g_days_hint;
+  if (fwrite(magic, 1, 4, fp) != 4) return -1;
+  if (fwrite(&ver, 4, 1, fp) != 1) return -1;
+  if (fwrite(&days, 4, 1, fp) != 1) return -1;
+  if (g_n == 0) return 0;
+  std::vector<float> buf((size_t)g_n * 5);
+  // 逐数组取回再交织, 避免设备端拼装
+  std::vector<float> xs(g_n), ys(g_n), vxs(g_n), vys(g_n), ms(g_n);
+  CK(cudaMemcpy(xs.data(), dPX, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(ys.data(), dPY, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vxs.data(), dVX, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vys.data(), dVY, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(ms.data(), dMS, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  for (int i = 0; i < g_n; i++) {
+    buf[5 * i + 0] = xs[i]; buf[5 * i + 1] = ys[i];
+    buf[5 * i + 2] = vxs[i]; buf[5 * i + 3] = vys[i];
+    buf[5 * i + 4] = ms[i];
+  }
+  if (fwrite(buf.data(), 4, (size_t)g_n * 5, fp) != (size_t)g_n * 5) return -1;
+  return days;
+}
+
+int load_state(FILE* fp) {
+  char magic[4];
+  if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "NBSV", 4) != 0) return -1;
+  int ver = 0, days = 0;
+  if (fread(&ver, 4, 1, fp) != 1 || ver != 1) return -1;
+  if (fread(&days, 4, 1, fp) != 1) return -1;
+  // 探长度: cur 已在 12 字节头之后, end-cur 即 body 字节数
+  long cur = ftell(fp);
+  fseek(fp, 0, SEEK_END);
+  long end = ftell(fp);
+  fseek(fp, cur, SEEK_SET);
+  long nbytes = end - cur;
+  if (nbytes < 0 || nbytes % 20 != 0) return -1;
+  int n = (int)(nbytes / 20);
+  if (n == 0) { g_n = 0; g_days_hint = days; return days; }
+  if (n > g_maxN) return -1;
+  std::vector<float> buf((size_t)n * 5);
+  size_t got = fread(buf.data(), 4, (size_t)n * 5, fp);
+  if (got != (size_t)n * 5) return -1;
+  std::vector<float> xs(n), ys(n), vxs(n), vys(n), ms(n);
+  for (int i = 0; i < n; i++) {
+    xs[i] = buf[5 * i + 0]; ys[i] = buf[5 * i + 1];
+    vxs[i] = buf[5 * i + 2]; vys[i] = buf[5 * i + 3];
+    ms[i] = buf[5 * i + 4];
+  }
+  g_n = 0;   // 直接覆盖, 不复用 add_bodies 的追加语义
+  CK(cudaMemcpy(dPX, xs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dPY, ys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dVX, vxs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  g_n = n;
+  g_days_hint = days;
+  return days;
+}
+
 int fetch_all(float* x, float* y, float* vx, float* vy, float* m, int cap) {
   int k = std::min(g_n, cap);
   if (k <= 0) return 0;

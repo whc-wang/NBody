@@ -22,6 +22,9 @@
 - **碰撞合并**：`dist < r_A+r_B` 判据，动量守恒合并；轻粒子默认不参与（气体行为），可开关
 - **粒子密度 ρ**：碰撞与渲染半径 `r = k·∛(m/ρ)` 同式可调
 - 引力常数 G、时间流速、拖尾长度、空间边界可调；自动限速防大位移穿透
+- **存档/读档**：二进制 NBSV 格式（魔数+版本+天数+每体 x,y,vx,vy,m float32）；界面"保存/导入"按钮；
+  命令行 `--save t` / `--loop-save t` / `--stdout` / `--load-from [file]`（缺省从 stdin，支持管道链）；
+  `--no-window` 无窗口模式（脚本化跑物理+存档）；`-h/--help/-?` 查看帮助
 
 ## 构建与运行
 
@@ -37,6 +40,18 @@ cd qt
 
 常用命令行参数：`--bench N 秒数`（基准模式）、`--nophys`（冻结物理只测渲染）、
 `--light-merge`（轻粒子也合并）、`--rho F`（粒子密度）、`--nebula N`（星云粒子数）、`--png 路径`（自截屏）。
+
+存档示例（二进制可管道串联）：
+
+```bash
+./nbodyqt --no-window --preset 3 --nebula 100000 --save 30        # 跑 30s 存档后退出
+./nbodyqt --no-window --load-from nbody.save --save 5             # 读档续跑 5s 再存
+./nbodyqt --no-window --load-from a.save --stdout 2>/dev/null | \
+  ./nbodyqt --no-window --load-from --save 1                      # 管道转换/验证
+./nbodyqt --no-window --loop-save 10                              # 每 10s 自动存档
+```
+
+每次保存输出一行日志：`SAVE <路径> ok n=<天体数> days=<模拟天数> bytes=<字节>`（stderr）。
 
 回归测试：`bash run_merge_tests.sh`（16 项数值核对 + 端到端 + 旋转盘长期行为 + 性能）。
 
