@@ -1,0 +1,14 @@
+[package]
+name = "nbody-physics"
+version = "0.1.0"
+edition = "2021"
+description = "N-body gravity sandbox physics engine (no_std), compiled to WASM for the WebGL2 frontend"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = true

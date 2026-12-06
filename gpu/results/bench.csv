@@ -1,0 +1,99 @@
+mode,method,dist,n,theta,prec,ms,mpairs_s,tflops,rms_rel,max_rel,note
+small,direct_naive_soa,disk,1024,0.00,rsqrtf,0.0664,7885.00,0.110,5.002e-07,6.792e-06,
+small,direct_tile_soa,disk,1024,0.00,rsqrtf,0.0439,11932.81,0.167,5.002e-07,6.792e-06,
+small,direct_tile_aos,disk,1024,0.00,rsqrtf,0.0380,13772.91,0.193,5.002e-07,6.792e-06,
+small,direct_tile_aos4,disk,1024,0.00,rsqrtf,0.1527,3429.89,0.048,5.002e-07,6.792e-06,
+small,direct_naive_soa,disk,2048,0.00,rsqrtf,0.1403,14941.61,0.209,7.166e-07,3.991e-06,
+small,direct_tile_soa,disk,2048,0.00,rsqrtf,0.0849,24702.83,0.346,7.166e-07,3.991e-06,
+small,direct_tile_aos,disk,2048,0.00,rsqrtf,0.0736,28476.47,0.399,7.166e-07,3.991e-06,
+small,direct_tile_aos4,disk,2048,0.00,rsqrtf,0.3092,6778.29,0.095,7.166e-07,3.991e-06,
+small,direct_naive_soa,disk,4096,0.00,rsqrtf,0.2860,29327.51,0.411,9.674e-07,5.696e-06,
+small,direct_tile_soa,disk,4096,0.00,rsqrtf,0.1336,62782.68,0.879,9.674e-07,5.696e-06,
+small,direct_tile_aos,disk,4096,0.00,rsqrtf,0.1157,72471.46,1.015,9.674e-07,5.696e-06,
+small,direct_tile_aos4,disk,4096,0.00,rsqrtf,0.4633,18103.14,0.253,9.674e-07,5.696e-06,
+small,direct_naive_soa,disk,8192,0.00,rsqrtf,0.5689,58970.04,0.826,1.345e-06,6.634e-06,
+small,direct_tile_soa,disk,8192,0.00,rsqrtf,0.4133,81185.83,1.137,1.345e-06,6.634e-06,
+small,direct_tile_aos,disk,8192,0.00,rsqrtf,0.4071,82417.00,1.154,1.345e-06,6.634e-06,
+small,direct_tile_aos4,disk,8192,0.00,rsqrtf,0.9766,34355.82,0.481,1.345e-06,6.634e-06,
+small,direct_naive_soa,disk,16384,0.00,rsqrtf,2.2596,59394.21,0.832,1.864e-06,7.516e-06,
+small,direct_tile_soa,disk,16384,0.00,rsqrtf,1.6199,82848.90,1.160,1.864e-06,7.516e-06,
+small,direct_tile_aos,disk,16384,0.00,rsqrtf,1.5874,84549.14,1.184,1.864e-06,7.516e-06,
+small,direct_tile_aos4,disk,16384,0.00,rsqrtf,1.9675,68214.88,0.955,1.864e-06,7.516e-06,
+small,direct_naive_soa,disk,32768,0.00,rsqrtf,9.0107,59579.75,0.834,2.644e-06,1.511e-05,
+small,direct_tile_soa,disk,32768,0.00,rsqrtf,6.2190,86324.31,1.209,2.644e-06,1.511e-05,
+small,direct_tile_aos,disk,32768,0.00,rsqrtf,6.2752,85552.29,1.198,2.644e-06,1.511e-05,
+small,direct_tile_aos4,disk,32768,0.00,rsqrtf,6.1685,87031.61,1.218,2.644e-06,1.511e-05,
+small,direct_naive_soa,disk,65536,0.00,rsqrtf,35.5628,60384.69,0.845,-1.000e+00,-1.000e+00,
+small,direct_tile_soa,disk,65536,0.00,rsqrtf,24.1532,88909.76,1.245,-1.000e+00,-1.000e+00,
+small,direct_tile_aos,disk,65536,0.00,rsqrtf,24.2372,88601.62,1.240,-1.000e+00,-1.000e+00,
+small,direct_tile_aos4,disk,65536,0.00,rsqrtf,23.8838,89912.54,1.259,-1.000e+00,-1.000e+00,
+prec,direct_tile_soa,disk,16384,0.00,sqrt_div,3.5668,37627.73,0.527,1.892e-06,9.522e-06,
+prec,direct_tile_soa,disk,16384,0.00,rsqrtf,1.5921,84296.94,1.180,1.892e-06,1.042e-05,
+prec,direct_tile_soa,disk,16384,0.00,frsqrt_rn,3.8474,34883.41,0.488,1.892e-06,9.592e-06,
+prec,direct_tile_soa,disk,16384,0.00,bits1newton,1.8227,73630.75,1.031,2.803e-03,8.420e-03,
+prec,direct_tile_soa,disk,16384,0.00,bits0newton,1.3641,98387.44,1.377,4.296e-02,2.445e-01,
+prec,direct_tile_soa,disk,65536,0.00,sqrt_div,50.5441,42486.69,0.595,3.735e-06,1.472e-05,
+prec,direct_tile_soa,disk,65536,0.00,rsqrtf,24.2730,88470.88,1.239,3.734e-06,1.466e-05,
+prec,direct_tile_soa,disk,65536,0.00,frsqrt_rn,53.9860,39777.93,0.557,3.735e-06,1.462e-05,
+prec,direct_tile_soa,disk,65536,0.00,bits1newton,27.8440,77124.34,1.080,2.795e-03,7.107e-03,
+prec,direct_tile_soa,disk,65536,0.00,bits0newton,20.9999,102260.29,1.432,4.219e-02,1.607e-01,
+large,bh_traverse,disk,4096,1.00,rsqrtf,0.0271,6462.88,0.090,-1.000e+00,-1.000e+00,build 0.294 ms, nodes 6678, lv 8, inter/body 43, vram 0.5 MB, 132 B/body
+large,bh_build,disk,4096,0.00,-,0.2937,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,4096,0.00,-,0.3209,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,8192,1.00,rsqrtf,0.0284,12526.65,0.175,-1.000e+00,-1.000e+00,build 0.332 ms, nodes 12573, lv 8, inter/body 43, vram 1.0 MB, 132 B/body
+large,bh_build,disk,8192,0.00,-,0.3324,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,8192,0.00,-,0.3608,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,16384,1.00,rsqrtf,0.0394,18082.46,0.253,-1.000e+00,-1.000e+00,build 0.450 ms, nodes 22398, lv 8, inter/body 43, vram 2.1 MB, 132 B/body
+large,bh_build,disk,16384,0.00,-,0.4502,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,16384,0.00,-,0.4896,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,32768,1.00,rsqrtf,0.0641,22232.40,0.311,-1.000e+00,-1.000e+00,build 0.426 ms, nodes 36259, lv 8, inter/body 43, vram 4.1 MB, 132 B/body
+large,bh_build,disk,32768,0.00,-,0.4256,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,32768,0.00,-,0.4897,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,65536,1.00,rsqrtf,0.1011,28221.11,0.395,-1.000e+00,-1.000e+00,build 0.564 ms, nodes 50702, lv 8, inter/body 44, vram 8.3 MB, 132 B/body
+large,bh_build,disk,65536,0.00,-,0.5639,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,65536,0.00,-,0.6650,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_theta,disk,65536,0.50,rsqrtf,0.6056,17077.49,0.239,8.463e-03,6.055e-02,inter/body 158
+large,bh_theta,disk,65536,0.75,rsqrtf,0.2214,22763.16,0.319,1.994e-02,2.482e-01,inter/body 77
+large,bh_theta,disk,65536,1.00,rsqrtf,0.0991,28787.97,0.403,3.802e-02,4.948e-01,inter/body 44
+large,bh_theta,disk,65536,1.25,rsqrtf,0.0760,25037.50,0.351,6.745e-02,1.134e+00,inter/body 29
+large,bh_prec,disk,65536,1.00,sqrt_div,0.1090,0.00,0.000,3.802e-02,4.948e-01,
+large,bh_prec,disk,65536,1.00,rsqrtf,0.0987,0.00,0.000,3.802e-02,4.948e-01,
+large,bh_prec,disk,65536,1.00,frsqrt_rn,0.1292,0.00,0.000,3.802e-02,4.948e-01,
+large,bh_prec,disk,65536,1.00,bits1newton,0.1021,0.00,0.000,4.001e-02,4.761e-01,
+large,bh_prec,disk,65536,1.00,bits0newton,0.1002,0.00,0.000,4.999e-02,1.091e+00,
+large,bh_traverse,disk,131072,1.00,rsqrtf,0.1992,28644.19,0.401,-1.000e+00,-1.000e+00,build 0.937 ms, nodes 60294, lv 8, inter/body 44, vram 16.5 MB, 132 B/body
+large,bh_build,disk,131072,0.00,-,0.9365,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,131072,0.00,-,1.1357,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,262144,1.00,rsqrtf,0.3405,33632.87,0.471,-1.000e+00,-1.000e+00,build 1.759 ms, nodes 63705, lv 8, inter/body 44, vram 33.0 MB, 132 B/body
+large,bh_build,disk,262144,0.00,-,1.7593,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,262144,0.00,-,2.0998,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_theta,disk,262144,0.50,rsqrtf,1.8964,21919.47,0.307,-1.000e+00,-1.000e+00,inter/body 159
+large,bh_theta,disk,262144,0.75,rsqrtf,0.7360,27507.13,0.385,-1.000e+00,-1.000e+00,inter/body 77
+large,bh_theta,disk,262144,1.00,rsqrtf,0.3680,31120.89,0.436,-1.000e+00,-1.000e+00,inter/body 44
+large,bh_theta,disk,262144,1.25,rsqrtf,0.2013,37944.43,0.531,-1.000e+00,-1.000e+00,inter/body 29
+large,bh_traverse,disk,524288,1.00,rsqrtf,0.6697,34313.89,0.480,-1.000e+00,-1.000e+00,build 3.321 ms, nodes 64206, lv 8, inter/body 44, vram 66.0 MB, 132 B/body
+large,bh_build,disk,524288,0.00,-,3.3209,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,524288,0.00,-,3.9905,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,1048576,1.00,rsqrtf,1.2513,36687.29,0.514,-1.000e+00,-1.000e+00,build 6.451 ms, nodes 64305, lv 8, inter/body 44, vram 132.0 MB, 132 B/body
+large,bh_build,disk,1048576,0.00,-,6.4510,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,1048576,0.00,-,7.7022,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_traverse,disk,2097152,1.00,rsqrtf,2.5151,36728.23,0.514,-1.000e+00,-1.000e+00,build 12.924 ms, nodes 64370, lv 8, inter/body 44, vram 264.0 MB, 132 B/body
+large,bh_build,disk,2097152,0.00,-,12.9239,0.00,0.000,-1.000e+00,-1.000e+00,
+large,bh_total,disk,2097152,0.00,-,15.4390,0.00,0.000,-1.000e+00,-1.000e+00,
+depth,bh_traverse,disk,131072,6.00,rsqrtf,0.5939,0.00,0.000,-1.000e+00,-1.000e+00,build 0.712 ms, nodes 4204, nodes/body 0.03
+depth,bh_build,disk,131072,0.00,-,0.7118,0.00,0.000,-1.000e+00,-1.000e+00,build 0.712 ms, nodes 4204, nodes/body 0.03
+depth,bh_traverse,disk,131072,8.00,rsqrtf,0.2030,0.00,0.000,-1.000e+00,-1.000e+00,build 0.903 ms, nodes 60218, nodes/body 0.46
+depth,bh_build,disk,131072,0.00,-,0.9029,0.00,0.000,-1.000e+00,-1.000e+00,build 0.903 ms, nodes 60218, nodes/body 0.46
+depth,bh_traverse,disk,131072,10.00,rsqrtf,0.1998,0.00,0.000,-1.000e+00,-1.000e+00,build 1.181 ms, nodes 200233, nodes/body 1.53
+depth,bh_build,disk,131072,0.00,-,1.1814,0.00,0.000,-1.000e+00,-1.000e+00,build 1.181 ms, nodes 200233, nodes/body 1.53
+depth,bh_traverse,disk,131072,12.00,rsqrtf,0.1956,0.00,0.000,-1.000e+00,-1.000e+00,build 1.323 ms, nodes 223904, nodes/body 1.71
+depth,bh_build,disk,131072,0.00,-,1.3226,0.00,0.000,-1.000e+00,-1.000e+00,build 1.323 ms, nodes 223904, nodes/body 1.71
+dist,bh_traverse,disk,131072,1.00,rsqrtf,0.1823,31421.26,0.440,-1.000e+00,-1.000e+00,build 0.864 ms, nodes 60251, inter/body 44
+dist,bh_build,disk,131072,0.00,-,0.8635,0.00,0.000,-1.000e+00,-1.000e+00,
+dist,direct_tile_aos,disk,32768,0.00,rsqrtf,6.1652,87078.53,1.219,-1.000e+00,-1.000e+00,
+dist,bh_traverse,uniform,131072,1.00,rsqrtf,0.1286,22617.44,0.317,-1.000e+00,-1.000e+00,build 0.945 ms, nodes 65018, inter/body 22
+dist,bh_build,uniform,131072,0.00,-,0.9446,0.00,0.000,-1.000e+00,-1.000e+00,
+dist,direct_tile_aos,uniform,32768,0.00,rsqrtf,6.3434,84631.91,1.185,-1.000e+00,-1.000e+00,
+dist,bh_traverse,core,131072,1.00,rsqrtf,0.1382,35114.60,0.492,-1.000e+00,-1.000e+00,build 1.034 ms, nodes 45850, inter/body 37
+dist,bh_build,core,131072,0.00,-,1.0344,0.00,0.000,-1.000e+00,-1.000e+00,
+dist,direct_tile_aos,core,32768,0.00,rsqrtf,6.3256,84869.57,1.188,-1.000e+00,-1.000e+00,

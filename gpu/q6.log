@@ -1,0 +1,120 @@
+GPU: NVIDIA GeForce RTX 3050  sm_86  SM=18  max.sm=1.47 GHz  mem=5797 MB  L2=1.50 MB
+build max depth=16, fp32, flop/pair=14 (convention)
+
+=== 小规模模式: 直和 (disk 分布, eps=0.03) ===
+direct_naive_soa              disk     1024  0.00 rsqrtf         0.0664 ms  7885.13 Mp/s    0.11 TFLOP/s  rms 5.00e-07 max 6.79e-06  
+direct_tile_soa               disk     1024  0.00 rsqrtf         0.0440 ms 11903.65 Mp/s    0.17 TFLOP/s  rms 5.00e-07 max 6.79e-06  
+direct_tile_aos               disk     1024  0.00 rsqrtf         0.0405 ms 12926.46 Mp/s    0.18 TFLOP/s  rms 5.00e-07 max 6.79e-06  
+direct_tile_aos4              disk     1024  0.00 rsqrtf         0.1545 ms  3389.23 Mp/s    0.05 TFLOP/s  rms 5.00e-07 max 6.79e-06  
+direct_naive_soa              disk     2048  0.00 rsqrtf         0.1337 ms 15679.82 Mp/s    0.22 TFLOP/s  rms 7.17e-07 max 3.99e-06  
+direct_tile_soa               disk     2048  0.00 rsqrtf         0.0805 ms 26039.95 Mp/s    0.36 TFLOP/s  rms 7.17e-07 max 3.99e-06  
+direct_tile_aos               disk     2048  0.00 rsqrtf         0.0551 ms 38048.33 Mp/s    0.53 TFLOP/s  rms 7.17e-07 max 3.99e-06  
+direct_tile_aos4              disk     2048  0.00 rsqrtf         0.2262 ms  9267.97 Mp/s    0.13 TFLOP/s  rms 7.17e-07 max 3.99e-06  
+direct_naive_soa              disk     4096  0.00 rsqrtf         0.1995 ms 42038.03 Mp/s    0.59 TFLOP/s  rms 9.67e-07 max 5.70e-06  
+direct_tile_soa               disk     4096  0.00 rsqrtf         0.1211 ms 69280.55 Mp/s    0.97 TFLOP/s  rms 9.67e-07 max 5.70e-06  
+direct_tile_aos               disk     4096  0.00 rsqrtf         0.1119 ms 74925.92 Mp/s    1.05 TFLOP/s  rms 9.67e-07 max 5.70e-06  
+direct_tile_aos4              disk     4096  0.00 rsqrtf         0.4651 ms 18032.79 Mp/s    0.25 TFLOP/s  rms 9.67e-07 max 5.70e-06  
+direct_naive_soa              disk     8192  0.00 rsqrtf         0.5638 ms 59511.98 Mp/s    0.83 TFLOP/s  rms 1.34e-06 max 6.63e-06  
+direct_tile_soa               disk     8192  0.00 rsqrtf         0.4191 ms 80062.04 Mp/s    1.12 TFLOP/s  rms 1.34e-06 max 6.63e-06  
+direct_tile_aos               disk     8192  0.00 rsqrtf         0.4024 ms 83372.30 Mp/s    1.17 TFLOP/s  rms 1.34e-06 max 6.63e-06  
+direct_tile_aos4              disk     8192  0.00 rsqrtf         0.9500 ms 35316.61 Mp/s    0.49 TFLOP/s  rms 1.34e-06 max 6.63e-06  
+direct_naive_soa              disk    16384  0.00 rsqrtf         2.2194 ms 60472.24 Mp/s    0.85 TFLOP/s  rms 1.86e-06 max 7.52e-06  
+direct_tile_soa               disk    16384  0.00 rsqrtf         1.6311 ms 82281.32 Mp/s    1.15 TFLOP/s  rms 1.86e-06 max 7.52e-06  
+direct_tile_aos               disk    16384  0.00 rsqrtf         1.5834 ms 84758.25 Mp/s    1.19 TFLOP/s  rms 1.86e-06 max 7.52e-06  
+direct_tile_aos4              disk    16384  0.00 rsqrtf         1.9467 ms 68943.15 Mp/s    0.97 TFLOP/s  rms 1.86e-06 max 7.52e-06  
+direct_naive_soa              disk    32768  0.00 rsqrtf         9.0128 ms 59565.72 Mp/s    0.83 TFLOP/s  rms 2.64e-06 max 1.51e-05  
+direct_tile_soa               disk    32768  0.00 rsqrtf         6.4091 ms 83764.19 Mp/s    1.17 TFLOP/s  rms 2.64e-06 max 1.51e-05  
+direct_tile_aos               disk    32768  0.00 rsqrtf         6.3204 ms 84939.72 Mp/s    1.19 TFLOP/s  rms 2.64e-06 max 1.51e-05  
+direct_tile_aos4              disk    32768  0.00 rsqrtf         6.0759 ms 88357.96 Mp/s    1.24 TFLOP/s  rms 2.64e-06 max 1.51e-05  
+direct_naive_soa              disk    65536  0.00 rsqrtf        35.5559 ms 60396.39 Mp/s    0.85 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_soa               disk    65536  0.00 rsqrtf        24.2241 ms 88649.29 Mp/s    1.24 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_aos               disk    65536  0.00 rsqrtf        24.0159 ms 89417.99 Mp/s    1.25 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_aos4              disk    65536  0.00 rsqrtf        23.9340 ms 89724.04 Mp/s    1.26 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+
+=== 低精度函数对比 (direct_tile_soa, disk, eps=0.03) ===
+direct_tile_soa               disk    16384  0.00 sqrt_div       3.4957 ms 38392.86 Mp/s    0.54 TFLOP/s  rms 1.89e-06 max 9.52e-06  
+direct_tile_soa               disk    16384  0.00 rsqrtf         1.6117 ms 83271.85 Mp/s    1.17 TFLOP/s  rms 1.89e-06 max 1.04e-05  
+direct_tile_soa               disk    16384  0.00 frsqrt_rn      3.8158 ms 35172.03 Mp/s    0.49 TFLOP/s  rms 1.89e-06 max 9.59e-06  
+direct_tile_soa               disk    16384  0.00 bits1newton    1.8336 ms 73196.30 Mp/s    1.02 TFLOP/s  rms 2.80e-03 max 8.42e-03  
+direct_tile_soa               disk    16384  0.00 bits0newton    1.3901 ms 96547.29 Mp/s    1.35 TFLOP/s  rms 4.30e-02 max 2.44e-01  
+direct_tile_soa               disk    65536  0.00 sqrt_div      49.7128 ms 43197.13 Mp/s    0.60 TFLOP/s  rms 3.74e-06 max 1.47e-05  
+direct_tile_soa               disk    65536  0.00 rsqrtf        23.9001 ms 89851.06 Mp/s    1.26 TFLOP/s  rms 3.73e-06 max 1.47e-05  
+direct_tile_soa               disk    65536  0.00 frsqrt_rn     54.4958 ms 39405.78 Mp/s    0.55 TFLOP/s  rms 3.74e-06 max 1.46e-05  
+direct_tile_soa               disk    65536  0.00 bits1newton   28.1286 ms 76343.93 Mp/s    1.07 TFLOP/s  rms 2.80e-03 max 7.11e-03  
+direct_tile_soa               disk    65536  0.00 bits0newton   21.1063 ms 101744.32 Mp/s    1.42 TFLOP/s  rms 4.22e-02 max 1.61e-01  
+
+=== 大规模模式: Barnes-Hut (GPU 建树, disk, eps=0.06, theta=1.0) ===
+     [VRAM n=4096] tree+buffers 0.0 MB (free 5002/5797 MB)
+bh_traverse                   disk     4096  1.00 rsqrtf         0.0272 ms  6447.52 Mp/s    0.09 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.354 ms, nodes 6678, lv 8, inter/body 43, vram 0.5 MB, 132 B/body
+bh_build                      disk     4096  0.00 -              0.3544 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk     4096  0.00 -              0.3816 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=4096] direct 等价 21980.09 Mp/s
+     [VRAM n=8192] tree+buffers 2.0 MB (free 5000/5797 MB)
+bh_traverse                   disk     8192  1.00 rsqrtf         0.0285 ms 12463.19 Mp/s    0.17 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.392 ms, nodes 12573, lv 8, inter/body 43, vram 1.0 MB, 132 B/body
+bh_build                      disk     8192  0.00 -              0.3922 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk     8192  0.00 -              0.4207 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=8192] direct 等价 79741.04 Mp/s
+     [VRAM n=16384] tree+buffers 0.0 MB (free 5000/5797 MB)
+bh_traverse                   disk    16384  1.00 rsqrtf         0.0416 ms 17108.85 Mp/s    0.24 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.348 ms, nodes 22398, lv 8, inter/body 43, vram 2.1 MB, 132 B/body
+bh_build                      disk    16384  0.00 -              0.3476 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk    16384  0.00 -              0.3892 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=16384] direct 等价 344820.75 Mp/s
+  [validate n=16384] nodes=22398 internal=8629 leaves=11460 multi=2309 bad=0 missing=0 dup=0 rootMass=15252.6309 sumMass=15252.6313 relerr=3.17e-08
+     [VRAM n=32768] tree+buffers 2.0 MB (free 4998/5797 MB)
+bh_traverse                   disk    32768  1.00 rsqrtf         0.0646 ms 22069.56 Mp/s    0.31 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.445 ms, nodes 36259, lv 8, inter/body 43, vram 4.1 MB, 132 B/body
+bh_build                      disk    32768  0.00 -              0.4449 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk    32768  0.00 -              0.5094 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=32768] direct 等价 1053795.83 Mp/s
+     [VRAM n=65536] tree+buffers 8.0 MB (free 4990/5797 MB)
+bh_traverse                   disk    65536  1.00 rsqrtf         0.1015 ms 28116.47 Mp/s    0.39 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.557 ms, nodes 50702, lv 8, inter/body 44, vram 8.3 MB, 132 B/body
+bh_build                      disk    65536  0.00 -              0.5570 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk    65536  0.00 -              0.6585 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=65536] direct 等价 3260926.17 Mp/s
+bh_theta                      disk    65536  0.50 rsqrtf         0.5996 ms 17248.95 Mp/s    0.24 TFLOP/s  rms 8.46e-03 max 6.06e-02  inter/body 158
+bh_theta                      disk    65536  0.75 rsqrtf         0.2222 ms 22687.23 Mp/s    0.32 TFLOP/s  rms 1.99e-02 max 2.48e-01  inter/body 77
+bh_theta                      disk    65536  1.00 rsqrtf         0.0983 ms 29033.92 Mp/s    0.41 TFLOP/s  rms 3.80e-02 max 4.95e-01  inter/body 44
+bh_theta                      disk    65536  1.25 rsqrtf         0.0613 ms 31017.96 Mp/s    0.43 TFLOP/s  rms 6.75e-02 max 1.13e+00  inter/body 29
+bh_prec                       disk    65536  1.00 sqrt_div       0.1078 ms     0.00 Mp/s    0.00 TFLOP/s  rms 3.80e-02 max 4.95e-01  
+bh_prec                       disk    65536  1.00 rsqrtf         0.1224 ms     0.00 Mp/s    0.00 TFLOP/s  rms 3.80e-02 max 4.95e-01  
+bh_prec                       disk    65536  1.00 frsqrt_rn      0.1269 ms     0.00 Mp/s    0.00 TFLOP/s  rms 3.80e-02 max 4.95e-01  
+bh_prec                       disk    65536  1.00 bits1newton    0.0992 ms     0.00 Mp/s    0.00 TFLOP/s  rms 4.00e-02 max 4.76e-01  
+bh_prec                       disk    65536  1.00 bits0newton    0.0978 ms     0.00 Mp/s    0.00 TFLOP/s  rms 5.00e-02 max 1.09e+00  
+     [VRAM n=131072] tree+buffers 10.0 MB (free 4984/5797 MB)
+bh_traverse                   disk   131072  1.00 rsqrtf         0.1863 ms 30631.64 Mp/s    0.43 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.923 ms, nodes 60294, lv 8, inter/body 44, vram 16.5 MB, 132 B/body
+bh_build                      disk   131072  0.00 -              0.9226 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk   131072  0.00 -              1.1089 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=131072] direct 等价 7746401.12 Mp/s
+     [VRAM n=262144] tree+buffers 18.0 MB (free 4964/5797 MB)
+bh_traverse                   disk   262144  1.00 rsqrtf         0.3407 ms 33612.65 Mp/s    0.47 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.764 ms, nodes 63705, lv 8, inter/body 44, vram 33.0 MB, 132 B/body
+bh_build                      disk   262144  0.00 -              1.7637 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_total                      disk   262144  0.00 -              2.1045 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+     [BH n=262144] direct 等价 16326856.74 Mp/s
+bh_theta                      disk   262144  0.50 rsqrtf         1.9191 ms 21660.22 Mp/s    0.30 TFLOP/s  rms -1.00e+00 max -1.00e+00  inter/body 159
+bh_theta                      disk   262144  0.75 rsqrtf         0.7184 ms 28180.87 Mp/s    0.39 TFLOP/s  rms -1.00e+00 max -1.00e+00  inter/body 77
+bh_theta                      disk   262144  1.00 rsqrtf         0.4002 ms 28620.64 Mp/s    0.40 TFLOP/s  rms -1.00e+00 max -1.00e+00  inter/body 44
+bh_theta                      disk   262144  1.25 rsqrtf         0.2005 ms 38109.99 Mp/s    0.53 TFLOP/s  rms -1.00e+00 max -1.00e+00  inter/body 29
+
+=== 建树深度调优: BH@131072, disk, theta=1.0 ===
+bh_traverse                   disk   131072  6.00 rsqrtf         0.5944 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.713 ms, nodes 4192, nodes/body 0.03
+bh_build                      disk   131072  0.00 -              0.7126 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.713 ms, nodes 4192, nodes/body 0.03
+bh_traverse                   disk   131072  8.00 rsqrtf         0.1809 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.877 ms, nodes 60165, nodes/body 0.46
+bh_build                      disk   131072  0.00 -              0.8766 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.877 ms, nodes 60165, nodes/body 0.46
+bh_traverse                   disk   131072 10.00 rsqrtf         0.1939 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.181 ms, nodes 200280, nodes/body 1.53
+bh_build                      disk   131072  0.00 -              1.1806 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.181 ms, nodes 200280, nodes/body 1.53
+bh_traverse                   disk   131072 12.00 rsqrtf         0.1922 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.320 ms, nodes 224311, nodes/body 1.71
+bh_build                      disk   131072  0.00 -              1.3200 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.320 ms, nodes 224311, nodes/body 1.71
+
+=== 分布鲁棒性: BH@131072 (theta=1.0), direct@32768 ===
+bh_traverse                   disk   131072  1.00 rsqrtf         0.1959 ms 29156.76 Mp/s    0.41 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.865 ms, nodes 60270, inter/body 44
+bh_build                      disk   131072  0.00 -              0.8649 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_aos               disk    32768  0.00 rsqrtf         6.2466 ms 85942.98 Mp/s    1.20 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_traverse                uniform   131072  1.00 rsqrtf         0.1125 ms 25880.67 Mp/s    0.36 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 0.944 ms, nodes 64954, inter/body 22
+bh_build                   uniform   131072  0.00 -              0.9440 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_aos            uniform    32768  0.00 rsqrtf         6.2754 ms 85549.66 Mp/s    1.20 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+bh_traverse                   core   131072  1.00 rsqrtf         0.1410 ms 34405.61 Mp/s    0.48 TFLOP/s  rms -1.00e+00 max -1.00e+00  build 1.041 ms, nodes 45892, inter/body 37
+bh_build                      core   131072  0.00 -              1.0408 ms     0.00 Mp/s    0.00 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+direct_tile_aos               core    32768  0.00 rsqrtf         6.3249 ms 84880.14 Mp/s    1.19 TFLOP/s  rms -1.00e+00 max -1.00e+00  
+
+提示: 小规模(<=N*)用直和, 大规模用 BH; 交叉点见 direct/bh 各行.
+
+完成. 结果已写入 results/bench.csv
