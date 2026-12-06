@@ -1,6 +1,8 @@
 // CUDA N 体物理内核 (Qt 版): 直和 (N 小) / Barnes-Hut (N 大) + 渲染缓冲填充
 #include "sim.h"
 #include <cstdio>
+#include <fstream>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -778,13 +780,35 @@ void bh_accel(int n, float g, float eps2) {
 
 namespace sim {
 
+// 读 /proc/meminfo 的 MemAvailable (字节); 失败返回 0
+static long long host_mem_available() {
+  std::ifstream f("/proc/meminfo");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.compare(0, 14, "MemAvailable:") == 0) {
+      long long kb = atoll(line.c_str() + 14);
+      return kb * 1024;
+    }
+  }
+  return 0;
+}
+
 long long engine_max_bodies() {
   cudaFree(0);   // 确保上下文建立, cudaMemGetInfo 才有效
   size_t freeB = 0, totalB = 0;
   if (cudaMemGetInfo(&freeB, &totalB) != cudaSuccess) return 2LL * 1024 * 1024;   // 回退旧默认
-  // 每体占用估算 (字节): 状态+双缓冲+加速度 48 + BH 树 ~200 + merge 累加器 48 + CUB 排序临时 ~20 ≈ 316, 取 350 留余量
-  const long long PER_BODY = 350;
-  long long cap = (long long)((double)freeB * 0.85) / PER_BODY;
+  // GPU 侧每体占用 (字节): 状态+双缓冲+加速度 48 + BH 树 ~200 + merge 累加器 48 + CUB 排序临时 ~20 ≈ 316, 取 350 留余量
+  const long long PER_BODY_GPU = 350;
+  long long capGpu = (long long)((double)freeB * 0.85) / PER_BODY_GPU;
+  // 主机侧每体占用 (字节): hostStage (cap*12, 仅 staging 回退路径) + 初始化时
+  // add_bodies 的 5 个 vector 瞬时峰值 (cap*20) + Qt/GL 杂项 ≈ 取 64 留余量。
+  // 关键: 多进程并发时各自按"当时可用内存"估算会同时超配 → OOM。
+  // 这里只约束单进程, 并发协调交给使用方 (见 README: 不要同时开多个大 N 实例)。
+  const long long PER_BODY_HOST = 64;
+  long long capHost = 64LL * 1024 * 1024;   // 读不到 meminfo 时不设限
+  long long avail = host_mem_available();
+  if (avail > 0) capHost = (long long)((double)avail * 0.6) / PER_BODY_HOST;
+  long long cap = capGpu < capHost ? capGpu : capHost;
   if (cap < 65536) cap = 65536;
   if (cap > 64LL * 1024 * 1024) cap = 64LL * 1024 * 1024;   // 整数安全上限
   return cap;

@@ -315,17 +315,21 @@ void GLView::initializeGL() {
   glGenVertexArrays(1, &vaoBody);
   glGenVertexArrays(1, &vaoLine);
   glGenBuffers(1, &vboRender);
-  int cap = sim::max_bodies();
-  hostStage.resize((size_t)cap * 3);
-  glBindVertexArray(vaoBody);
-  glBindBuffer(GL_ARRAY_BUFFER, vboRender);
-  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap * 12, nullptr, GL_DYNAMIC_DRAW);
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 12, (void*)0);
-  glEnableVertexAttribArray(1);
-  glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 12, (void*)8);
-  glVertexAttribDivisor(0, 1);
-  glVertexAttribDivisor(1, 1);
+  // 无窗口模式不渲染: 跳过 hostStage (cap*12 字节) 与实例 VBO (cap*12 字节) 的分配,
+  // 大粒子数下这两块是主机内存的主要消耗 (多进程并发时曾致 OOM)。
+  if (!g_nowindow) {
+    int cap = sim::max_bodies();
+    hostStage.resize((size_t)cap * 3);
+    glBindVertexArray(vaoBody);
+    glBindBuffer(GL_ARRAY_BUFFER, vboRender);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap * 12, nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 12, (void*)8);
+    glVertexAttribDivisor(0, 1);
+    glVertexAttribDivisor(1, 1);
+  }
 
   glGenBuffers(1, &vboLine);
   glBindVertexArray(vaoLine);
@@ -334,8 +338,8 @@ void GLView::initializeGL() {
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void*)0);
 
-  // CUDA-GL 互操作
-  if (!g_staging) {
+  // CUDA-GL 互操作 (无窗口模式无 VBO 数据, 跳过)
+  if (!g_staging && !g_nowindow) {
     if (sim::gl_register((unsigned)vboRender, &cudaRes) == 0) interop = true;
   }
   printf("render path: %s, glow: %s, quad=%s\n",
