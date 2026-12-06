@@ -902,9 +902,15 @@ int main(int argc, char** argv) {
   dbg_phase("qapp-created");
   // 容量 = 引擎支持的最大粒子数 (按空闲显存估算), 不再是固定 2M
   g_nebulaMax = (int)std::min<long long>(sim::engine_max_bodies(), 100000000LL);
-  int capN = g_bench ? std::max(g_benchN, 65536)
-           : g_nowindow ? std::max((long long)g_nebulaN, 65536LL)   // 无窗口: 覆盖 --nebula 请求量
+  // 输入验证: 非法值报错退出, 不静默钳制 (避免 "存了个空档" 之类的困惑)
+  if (g_bench && g_benchN < 1) { fprintf(stderr, "error: --bench N 需要正整数\n"); return 1; }
+  if (g_saveAt == 0.f || g_loopSave == 0.f) { fprintf(stderr, "error: --save/--loop-save 的值需 > 0\n"); return 1; }
+  if (g_nebulaN < 1000) { fprintf(stderr, "error: --nebula 最小 1000\n"); return 1; }
+  int capN = g_bench ? std::min<long long>(g_benchN, g_nebulaMax)
+           : g_nowindow ? std::min<long long>(std::max((long long)g_nebulaN, 65536LL), g_nebulaMax)
            : (long long)g_nebulaMax;
+  if (g_bench && (long long)g_benchN > g_nebulaMax)
+    fprintf(stderr, "warning: --bench %d 超过引擎上限 %d, 已钳制\n", g_benchN, g_nebulaMax);
   sim::init((int)capN);
   dbg_phase("sim-init");
 

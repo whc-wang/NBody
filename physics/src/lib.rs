@@ -87,10 +87,13 @@ fn cbrt(x: f32) -> f32 {
     r
 }
 
-// 半径 ∝ 质量^(1/3), JS 侧渲染用同样的公式
+// 半径 ∝ 质量^(1/3), JS 侧渲染用同样的公式。
+// RMIN 与 Qt 版 BODY_RMIN 一致: 极小质量也保证可判定接触 (碰撞判据用同一公式)。
+const RMIN: f32 = 1e-6;
 #[inline(always)]
 fn radius_of(m: f32) -> f32 {
-    0.0032 * cbrt(m)
+    let r = 0.0032 * cbrt(m);
+    if r < RMIN { RMIN } else { r }
 }
 
 #[no_mangle]
