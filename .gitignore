@@ -5,6 +5,13 @@
 /qt/*.o
 /qt/moc_*.cpp
 /qt/*.moc
+
+# 存档与临时输出 (测试/运行产物, 不入库)
+/qt/nbody.save
+/qt/*.save
+/qt/err.log
+/qt/out.bin
+/tmp_*.bin
 /physics/target/
 /physics/Cargo.lock
 
