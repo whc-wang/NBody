@@ -1,0 +1,17 @@
+# 构建产物
+/qt/nbodyqt
+/gpu/bench
+/wasm/*.wasm
+/qt/*.o
+/qt/moc_*.cpp
+/qt/*.moc
+/physics/target/
+/physics/Cargo.lock
+
+# 编辑器/工具私有状态
+.atomcode/
+.vscode/
+.idea/
+
+# 会话记录 (工具自动生成, 不入版本库)
+session-*.md
