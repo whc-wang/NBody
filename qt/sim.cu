@@ -503,6 +503,25 @@ __global__ void k_merge_writeback(const double* __restrict__ acc, int n,
 
 
 
+// 速率直方图 (分位数的第一步): 每块先在共享内存聚合再 atomicAdd 到全局, 降低争用
+__global__ void k_hist_speed(const float* __restrict__ vx, const float* __restrict__ vy,
+                             int n, unsigned* bins, float inv, int nb) {
+  __shared__ unsigned sm[256];
+  for (int i = threadIdx.x; i < nb; i += blockDim.x) sm[i] = 0;
+  __syncthreads();
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    float a = vx[idx], b = vy[idx];
+    float v = sqrtf(a * a + b * b);
+    int bin = (int)(v * inv);
+    if (bin >= nb) bin = nb - 1;
+    atomicAdd(&sm[bin], 1u);
+  }
+  __syncthreads();
+  for (int i = threadIdx.x; i < nb; i += blockDim.x)
+    if (sm[i]) atomicAdd(&bins[i], sm[i]);
+}
+
 // 最大速度平方归约 (v²>=0, 用位模式的 unsigned atomicMax, 避免 float atomicMax 限制)
 __global__ void k_max_speed2(const float* vx, const float* vy, int n, unsigned* out) {
   __shared__ unsigned sm[256];
@@ -991,6 +1010,42 @@ float max_speed() {
   float v2;
   memcpy(&v2, &bits, 4);
   return sqrtf(v2);
+}
+
+// 速率 q 分位数: 先归约 max 定 bin 范围, 再 256-bin 直方图, 主机侧 bin 内线性插值。
+// 误差上界 = bin 宽 = vmax/256, 对限速判据足够。
+float speed_percentile(float q) {
+  if (g_n == 0 || q <= 0.f) return 0.f;
+  if (q >= 1.f) return max_speed();
+  static unsigned* d_max = nullptr;
+  if (!d_max) CK(cudaMalloc(&d_max, 4));
+  CK(cudaMemset(d_max, 0, 4));
+  int G = (g_n + 255) / 256;
+  k_max_speed2<<<G, 256>>>(dVX, dVY, g_n, d_max);
+  unsigned u = 0;
+  CK(cudaMemcpy(&u, d_max, 4, cudaMemcpyDeviceToHost));
+  float v2;
+  memcpy(&v2, &u, 4);
+  float vmax = sqrtf(v2);
+  if (vmax <= 0.f) return 0.f;
+
+  static unsigned* d_bins = nullptr;
+  const int NB = 256;
+  if (!d_bins) CK(cudaMalloc(&d_bins, NB * 4));
+  CK(cudaMemset(d_bins, 0, NB * 4));
+  k_hist_speed<<<G, 256>>>(dVX, dVY, g_n, d_bins, (float)NB / vmax, NB);
+  unsigned hb[NB];
+  CK(cudaMemcpy(hb, d_bins, NB * 4, cudaMemcpyDeviceToHost));
+  double target = (double)g_n * q;
+  double cum = 0;
+  for (int b = 0; b < NB; b++) {
+    if (cum + (double)hb[b] >= target) {
+      double frac = hb[b] > 0 ? (target - cum) / hb[b] : 0;
+      return (float)(((b + frac) / NB) * vmax);
+    }
+    cum += hb[b];
+  }
+  return vmax;
 }
 
 void set_preview_exact(bool on) { g_prevExact = on; }

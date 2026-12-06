@@ -627,11 +627,13 @@ void GLView::paintGL() {
   if (!P->paused && !(g_bench && g_nophys)) {
     int n0 = sim::count();
     double total = dt * P->timeScale;
-    // 自动限速: 预测本帧最大位移 vmax*total 超过阈值则等比缩小时间步长 (可关闭)
+    // 自动限速: 预测本帧最大位移 v*total 超过阈值则等比缩小时间步长 (可关闭)
+    // 用速率上四分位数而非最大值: max_speed 被尾部加热粒子主导, 会让限速越来越敏感
+    // (百万体星云实测: maxv 从 1.84 加热到 3.7, 限速系数 0.65→0.32); p75 代表盘的主体运动
     float limiter = 1.f;
     if (P->autoSpeed && n0 > 0) {
       const float MAX_DISP = 0.02f;  // 单帧允许的最大世界位移
-      float disp = sim::max_speed() * (float)total;
+      float disp = sim::speed_percentile(0.75f) * (float)total;
       if (disp > MAX_DISP) limiter = MAX_DISP / disp;
     }
     g_lastLimiter = limiter;
@@ -1048,7 +1050,7 @@ int main(int argc, char** argv) {
   auto* cbAuto = new QCheckBox(QString::fromUtf8("自动限速"), panel);
   cbAuto->setChecked(!g_noautospeed);
   P.autoSpeed = !g_noautospeed;
-  cbAuto->setToolTip(QString::fromUtf8("预测到星体单帧位移过大时自动降低时间流速"));
+  cbAuto->setToolTip(QString::fromUtf8("预测到星体单帧位移过大时自动降低时间流速\n(按速率上四分位数, 不受个别高速粒子影响)"));
   wheelRow->addWidget(cbAuto);
   pv->addLayout(wheelRow);
   QObject::connect(cbInvWheel, &QCheckBox::toggled, [&](bool on) { P.invertWheel = on; });
