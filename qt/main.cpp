@@ -92,6 +92,7 @@ static bool g_cloudMulti = false;     // false=单团(跟随拖拽半径), true=
 static int g_cloudCount = 200;        // 多团模式: 团数 (对数滑块 10~5000)
 static float g_cloudMass = 1.0f;      // 单粒子质量 (对数滑块 0.1~100)
 static float g_cloudSpeed = 0.35f;    // 切向速度系数
+static float g_cloudRadius = 0.3f;    // 团分布半径 (滑块, 对数 0.05~5)
 // ---- 功能4: 保存历史 ----
 struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time; };
 static std::vector<SaveEntry> g_saveHistory;
@@ -203,6 +204,9 @@ static int cloudCountToSlider(float n) { return (int)lroundf(logf(std::max(10.f,
 // 粒子团单粒子质量: 0.1..100 对数映射
 static float sliderToCloudMass(int t) { return 0.1f * powf(1000.f, t / 100.f); }
 static int cloudMassToSlider(float m) { return (int)lroundf(logf(std::max(0.1f, m) / 0.1f) / logf(1000.f) * 100.f); }
+// 粒子团分布半径: 0.05..5 对数映射
+static float sliderToCloudRadius(int t) { return 0.05f * powf(100.f, t / 100.f); }
+static int cloudRadiusToSlider(float r) { return (int)lroundf(logf(std::max(0.05f, r) / 0.05f) / logf(100.f) * 100.f); }
 
 // ---- 保存历史 ----
 static void refreshHistLabel() {
@@ -670,7 +674,7 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
     static std::vector<float> xs, ys, vxs, vys, ms;
     int cnt = 0;
     float cvx = (dx1 - dx0) * 2.f, cvy = (dy1 - dy0) * 2.f;   // 与发射单粒子同系数
-    spawnVelCloud(dcx, dcy, 0.3f, cvx, cvy, xs, ys, vxs, vys, ms, &cnt);
+    spawnVelCloud(dcx, dcy, g_cloudRadius, cvx, cvy, xs, ys, vxs, vys, ms, &cnt);
     sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
   }
   dragMode = 0;
@@ -1299,6 +1303,23 @@ int main(int argc, char** argv) {
   auto syncVmM = [&]() { vVmM->setText(QString::number(g_cloudMass, 'g', 3)); };
   syncVmM();
   QObject::connect(sVmM, &QSlider::valueChanged, [&](int v) { g_cloudMass = sliderToCloudMass(v); syncVmM(); });
+
+  // 团分布半径滑块 (对数 0.05~5)
+  auto* rowVm3 = new QHBoxLayout();
+  auto* labVmR = new QLabel(QString::fromUtf8("团半径"), panel);
+  rowVm3->addWidget(labVmR);
+  auto* sVmR = new QSlider(Qt::Horizontal, panel);
+  sVmR->setRange(0, 100);
+  sVmR->setValue(cloudRadiusToSlider(g_cloudRadius));
+  auto* vVmR = new QLabel(panel);
+  vVmR->setMinimumWidth(48);
+  vVmR->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  vVmR->setStyleSheet("color:#7f92b5;");
+  rowVm3->addWidget(sVmR, 1); rowVm3->addWidget(vVmR);
+  pv->addLayout(rowVm3);
+  auto syncVmR = [&]() { vVmR->setText(QString::number(g_cloudRadius, 'g', 3)); };
+  syncVmR();
+  QObject::connect(sVmR, &QSlider::valueChanged, [&](int v) { g_cloudRadius = sliderToCloudRadius(v); syncVmR(); });
 
   dbg_phase("presets");
   auto* presets = new QHBoxLayout();
