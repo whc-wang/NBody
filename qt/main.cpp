@@ -91,8 +91,8 @@ static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引�
 static bool g_cloudMulti = false;     // false=单团(跟随拖拽半径), true=多团(固定数量散布)
 static int g_cloudCount = 200;        // 多团模式: 团数 (对数滑块 10~5000)
 static float g_cloudMass = 1.0f;      // 单粒子质量 (对数滑块 0.1~100)
-static float g_cloudSpeed = 0.35f;    // 切向速度系数
-static float g_cloudRadius = 0.3f;    // 团分布半径 (滑块, 对数 0.05~5)
+static float g_cloudDensity = 1.0f;   // 星云密度 (滑块, 对数 0.1~100); ρ=1 时半径=基准 0.3 (未添加该功能时的表现)
+static constexpr float CLOUD_BASE_R = 0.3f;   // 密度=1 时的基准分布半径
 // ---- 功能4: 保存历史 ----
 struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time; };
 static std::vector<SaveEntry> g_saveHistory;
@@ -204,9 +204,9 @@ static int cloudCountToSlider(float n) { return (int)lroundf(logf(std::max(10.f,
 // 粒子团单粒子质量: 0.1..100 对数映射
 static float sliderToCloudMass(int t) { return 0.1f * powf(1000.f, t / 100.f); }
 static int cloudMassToSlider(float m) { return (int)lroundf(logf(std::max(0.1f, m) / 0.1f) / logf(1000.f) * 100.f); }
-// 粒子团分布半径: 0.05..5 对数映射
-static float sliderToCloudRadius(int t) { return 0.05f * powf(100.f, t / 100.f); }
-static int cloudRadiusToSlider(float r) { return (int)lroundf(logf(std::max(0.05f, r) / 0.05f) / logf(100.f) * 100.f); }
+// 星云密度: 0.1..100 对数映射 (ρ=1 居中); 半径 = CLOUD_BASE_R / ∛ρ (密度大→半径小→更密)
+static float sliderToCloudDensity(int t) { return 0.1f * powf(1000.f, t / 100.f); }
+static int cloudDensityToSlider(float d) { return (int)lroundf(logf(std::max(0.1f, d) / 0.1f) / logf(1000.f) * 100.f); }
 
 // ---- 保存历史 ----
 static void refreshHistLabel() {
@@ -276,7 +276,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   void buildAimLines();
   void spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs, float* vyvs, float* ms, int* cnt);
   // 功能3: 带速度的粒子团 (单团=拖拽半径内; 多团=固定数量散布)
-  void spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
+  void spawnVelCloud(float cx, float cy, float vx, float vy,
                      std::vector<float>& xs, std::vector<float>& ys,
                      std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt);
   void toWorld(QPointF pos, float* wx, float* wy);
@@ -476,13 +476,14 @@ static double urand() {
   return (double)(g_rng >> 11) / 9007199254740992.0;
 }
 
-// 功能3: 带速度的粒子团。数量 = g_cloudCount (粒子总数); 速度 = (vx,vy) 由右键拖动决定。
-// 单团: 全部粒子均匀撒在半径 radius 内; 多团: 分成小团 (每团 ~30) 散布在半径内。
-// 每个粒子速度 = 整体平动 (vx,vy) + 绕各自团心的切向分量 (g_cloudSpeed)。
-void GLView::spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
+// 功能3: 带速度的星云。数量 = g_cloudCount (粒子总数); 整体平移速度 (vx,vy) 由右键拖动决定。
+// 分布半径 = CLOUD_BASE_R / ∛g_cloudDensity (密度=1 时半径=基准 0.3, 即未添加密度功能时的表现)。
+// 单星云: 全部粒子均匀撒在半径内; 多星云: 分成小群 (每群 ~30) 散布在半径内。
+// 每个粒子速度 = 整体平动 (vx,vy) + 绕各自群心的切向分量 (内部旋转, 预设)。
+void GLView::spawnVelCloud(float cx, float cy, float vx, float vy,
                            std::vector<float>& xs, std::vector<float>& ys,
                            std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt) {
-  float R = std::max(radius, 0.05f);
+  float R = std::max(CLOUD_BASE_R / cbrtf(std::max(0.01f, g_cloudDensity)), 0.02f);
   int total = std::max(1, g_cloudCount);
   xs.clear(); ys.clear(); vxs.clear(); vys.clear(); ms.clear();
   xs.reserve(total); ys.reserve(total); vxs.reserve(total); vys.reserve(total); ms.reserve(total);
@@ -490,7 +491,7 @@ void GLView::spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
     for (int i = 0; i < total; i++) {
       double a = urand() * 6.283185307179586;
       float rr = R * sqrtf((float)urand());
-      float tv = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+      float tv = 0.35f * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);   // 内部旋转 (预设)
       xs.push_back(cx + rr * cosf((float)a)); ys.push_back(cy + rr * sinf((float)a));
       vxs.push_back(vx - sinf((float)a) * tv); vys.push_back(vy + cosf((float)a) * tv);
       ms.push_back(g_cloudMass);
@@ -508,7 +509,7 @@ void GLView::spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
       for (int i = 0; i < nHere; i++) {
         double a = urand() * 6.283185307179586;
         float rr = subR * sqrtf((float)urand());
-        float tv = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+        float tv = 0.35f * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
         xs.push_back(ccx + rr * cosf((float)a)); ys.push_back(ccy + rr * sinf((float)a));
         vxs.push_back(vx - sinf((float)a) * tv); vys.push_back(vy + cosf((float)a) * tv);
         ms.push_back(g_cloudMass);
@@ -674,7 +675,7 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
     static std::vector<float> xs, ys, vxs, vys, ms;
     int cnt = 0;
     float cvx = (dx1 - dx0) * 2.f, cvy = (dy1 - dy0) * 2.f;   // 与发射单粒子同系数
-    spawnVelCloud(dcx, dcy, g_cloudRadius, cvx, cvy, xs, ys, vxs, vys, ms, &cnt);
+    spawnVelCloud(dcx, dcy, cvx, cvy, xs, ys, vxs, vys, ms, &cnt);
     sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
   }
   dragMode = 0;
@@ -1265,12 +1266,12 @@ int main(int argc, char** argv) {
     if (g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
   });
 
-  // ---- 功能3: 带速度粒子团 (Shift+右键放置) ----
+  // ---- 功能3: 带速度星云 (勾选后右键放置) ----
   dbg_phase("velcloud");
   auto* rowVm = new QHBoxLayout();
-  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("粒子团模式"), panel);
+  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("星云模式"), panel);
   cbVmMulti->setChecked(g_cloudMulti);
-  cbVmMulti->setToolTip(QString::fromUtf8("勾选后右键直接放置带速度的粒子团 (拖动定范围):\n  单团: 拖拽半径内撒一批粒子\n  多团: 固定数量的小团散布在拖拽半径内\n未勾选时右键 = 发射单粒子"));
+  cbVmMulti->setToolTip(QString::fromUtf8("勾选后右键放置带速度的星云:\n  按下=定星云中心, 拖动=整体平移速度 (箭头), 松开放置\n  单星云: 全部粒子撒在密度半径内\n  多星云: 分成小群散布\n  内部保留预设旋转; 未勾选时右键 = 发射单粒子"));
   rowVm->addWidget(cbVmMulti);
   auto* labVmCnt = new QLabel(QString::fromUtf8("数量"), panel);
   rowVm->addWidget(labVmCnt);
@@ -1304,22 +1305,22 @@ int main(int argc, char** argv) {
   syncVmM();
   QObject::connect(sVmM, &QSlider::valueChanged, [&](int v) { g_cloudMass = sliderToCloudMass(v); syncVmM(); });
 
-  // 团分布半径滑块 (对数 0.05~5)
+  // 星云密度滑块 (对数 0.1~100; ρ=1 时半径=基准 0.3, 密度大→半径小→更密)
   auto* rowVm3 = new QHBoxLayout();
-  auto* labVmR = new QLabel(QString::fromUtf8("团半径"), panel);
+  auto* labVmR = new QLabel(QString::fromUtf8("星云密度"), panel);
   rowVm3->addWidget(labVmR);
   auto* sVmR = new QSlider(Qt::Horizontal, panel);
   sVmR->setRange(0, 100);
-  sVmR->setValue(cloudRadiusToSlider(g_cloudRadius));
+  sVmR->setValue(cloudDensityToSlider(g_cloudDensity));
   auto* vVmR = new QLabel(panel);
   vVmR->setMinimumWidth(48);
   vVmR->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
   vVmR->setStyleSheet("color:#7f92b5;");
   rowVm3->addWidget(sVmR, 1); rowVm3->addWidget(vVmR);
   pv->addLayout(rowVm3);
-  auto syncVmR = [&]() { vVmR->setText(QString::number(g_cloudRadius, 'g', 3)); };
+  auto syncVmR = [&]() { vVmR->setText(QString::number(g_cloudDensity, 'g', 3)); };
   syncVmR();
-  QObject::connect(sVmR, &QSlider::valueChanged, [&](int v) { g_cloudRadius = sliderToCloudRadius(v); syncVmR(); });
+  QObject::connect(sVmR, &QSlider::valueChanged, [&](int v) { g_cloudDensity = sliderToCloudDensity(v); syncVmR(); });
 
   dbg_phase("presets");
   auto* presets = new QHBoxLayout();
