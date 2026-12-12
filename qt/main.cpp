@@ -617,8 +617,9 @@ void GLView::mousePressEvent(QMouseEvent* e) {
   float wx, wy; toWorld(e->localPos(), &wx, &wy);
   if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ShiftModifier)) {
     dragMode = 2; dcx = wx; dcy = wy; dr = 0;              // Shift+左键: 星云团
-  } else if (e->button() == Qt::RightButton && (e->modifiers() & Qt::ShiftModifier)) {
-    dragMode = 4; dcx = wx; dcy = wy; dr = 0;              // Shift+右键: 带速度粒子团 (功能3)
+  } else if (e->button() == Qt::RightButton && g_cloudMulti) {
+    // 勾选「多团」后右键直接放带速度粒子团 (功能3); 未勾选时右键=发射单粒子
+    dragMode = 4; dcx = wx; dcy = wy; dr = 0;
   } else if (e->button() == Qt::RightButton) {
     dragMode = 1; dx0 = dx1 = wx; dy0 = dy1 = wy; previewN = 0;  // 右键: 发射
   } else if (e->button() == Qt::LeftButton) {
@@ -1249,9 +1250,9 @@ int main(int argc, char** argv) {
   // ---- 功能3: 带速度粒子团 (Shift+右键放置) ----
   dbg_phase("velcloud");
   auto* rowVm = new QHBoxLayout();
-  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("多团"), panel);
+  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("粒子团模式"), panel);
   cbVmMulti->setChecked(g_cloudMulti);
-  cbVmMulti->setToolTip(QString::fromUtf8("单团: 拖拽半径内撒一批粒子\n多团: 固定数量的小团散布在拖拽半径内"));
+  cbVmMulti->setToolTip(QString::fromUtf8("勾选后右键直接放置带速度的粒子团 (拖动定范围):\n  单团: 拖拽半径内撒一批粒子\n  多团: 固定数量的小团散布在拖拽半径内\n未勾选时右键 = 发射单粒子"));
   rowVm->addWidget(cbVmMulti);
   auto* labVmCnt = new QLabel(QString::fromUtf8("数量"), panel);
   rowVm->addWidget(labVmCnt);
@@ -1303,7 +1304,7 @@ int main(int argc, char** argv) {
   g_stats->setStyleSheet("color:#7f92b5; border-top:1px solid #1b2a44; padding-top:8px;");
   pv->addWidget(g_stats);
   pv->addStretch(1);
-  auto* hint = new QLabel(QString::fromUtf8("左键拖动=移动视野 · 右键拖动=发射 · Shift+左键=撒星云 · Shift+右键=带速度粒子团 · 滚轮=缩放"), panel);
+  auto* hint = new QLabel(QString::fromUtf8("左键拖动=移动视野 · 右键拖动=发射/粒子团(勾选后) · Shift+左键=撒星云 · 滚轮=缩放"), panel);
   hint->setStyleSheet("color:#53637f; font-size:11px;");
   hint->setWordWrap(true);
   pv->addWidget(hint);
