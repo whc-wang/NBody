@@ -272,7 +272,8 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   void buildAimLines();
   void spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs, float* vyvs, float* ms, int* cnt);
   // 功能3: 带速度的粒子团 (单团=拖拽半径内; 多团=固定数量散布)
-  void spawnVelCloud(float cx, float cy, float r, std::vector<float>& xs, std::vector<float>& ys,
+  void spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
+                     std::vector<float>& xs, std::vector<float>& ys,
                      std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt);
   void toWorld(QPointF pos, float* wx, float* wy);
 
@@ -471,45 +472,48 @@ static double urand() {
   return (double)(g_rng >> 11) / 9007199254740992.0;
 }
 
-// 功能3: 带速度的粒子团。单团: 半径 r 内撒 g_cloudCount 个; 多团: g_cloudCount 个小团散布在 r 内。
-// 每粒子带切向速度 (绕团心), 质量 = g_cloudMass。
-void GLView::spawnVelCloud(float cx, float cy, float r, std::vector<float>& xs, std::vector<float>& ys,
+// 功能3: 带速度的粒子团。数量 = g_cloudCount (粒子总数); 速度 = (vx,vy) 由右键拖动决定。
+// 单团: 全部粒子均匀撒在半径 radius 内; 多团: 分成小团 (每团 ~30) 散布在半径内。
+// 每个粒子速度 = 整体平动 (vx,vy) + 绕各自团心的切向分量 (g_cloudSpeed)。
+void GLView::spawnVelCloud(float cx, float cy, float radius, float vx, float vy,
+                           std::vector<float>& xs, std::vector<float>& ys,
                            std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt) {
-  float R = std::max(r, 0.05f);
+  float R = std::max(radius, 0.05f);
   int total = std::max(1, g_cloudCount);
   xs.clear(); ys.clear(); vxs.clear(); vys.clear(); ms.clear();
   xs.reserve(total); ys.reserve(total); vxs.reserve(total); vys.reserve(total); ms.reserve(total);
   if (!g_cloudMulti) {
-    // 单团: total 个粒子均匀撒在半径 R 内, 绕 (cx,cy) 切向速度
     for (int i = 0; i < total; i++) {
       double a = urand() * 6.283185307179586;
       float rr = R * sqrtf((float)urand());
-      float vt = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+      float tv = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
       xs.push_back(cx + rr * cosf((float)a)); ys.push_back(cy + rr * sinf((float)a));
-      vxs.push_back(-sinf((float)a) * vt); vys.push_back(cosf((float)a) * vt);
+      vxs.push_back(vx - sinf((float)a) * tv); vys.push_back(vy + cosf((float)a) * tv);
       ms.push_back(g_cloudMass);
     }
   } else {
-    // 多团: total 个小团, 团心散布在半径 R 内, 每团 ~30 粒子
     const int per = 30;
+    int nClusters = std::max(1, (total + per - 1) / per);
     float subR = std::max(0.03f, R * 0.15f);
-    for (int c = 0; c < total; c++) {
+    int placed = 0;
+    for (int c = 0; c < nClusters && placed < total; c++) {
       double ca = urand() * 6.283185307179586;
       float cr = R * sqrtf((float)urand());
       float ccx = cx + cr * cosf((float)ca), ccy = cy + cr * sinf((float)ca);
-      for (int i = 0; i < per; i++) {
+      int nHere = std::min(per, total - placed);
+      for (int i = 0; i < nHere; i++) {
         double a = urand() * 6.283185307179586;
         float rr = subR * sqrtf((float)urand());
-        float vt = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+        float tv = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
         xs.push_back(ccx + rr * cosf((float)a)); ys.push_back(ccy + rr * sinf((float)a));
-        vxs.push_back(-sinf((float)a) * vt); vys.push_back(cosf((float)a) * vt);
+        vxs.push_back(vx - sinf((float)a) * tv); vys.push_back(vy + cosf((float)a) * tv);
         ms.push_back(g_cloudMass);
       }
+      placed += nHere;
     }
   }
   *cnt = (int)xs.size();
 }
-
 void GLView::spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs,
                         float* vyvs, float* ms, int* cnt) {
   float R = std::max(r, 0.05f);
@@ -618,8 +622,8 @@ void GLView::mousePressEvent(QMouseEvent* e) {
   if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ShiftModifier)) {
     dragMode = 2; dcx = wx; dcy = wy; dr = 0;              // Shift+左键: 星云团
   } else if (e->button() == Qt::RightButton && g_cloudMulti) {
-    // 勾选「多团」后右键直接放带速度粒子团 (功能3); 未勾选时右键=发射单粒子
-    dragMode = 4; dcx = wx; dcy = wy; dr = 0;
+    // 粒子团模式: 右键按下=定团中心, 拖动=调速度向量 (箭头), 松开放置
+    dragMode = 4; dcx = wx; dcy = wy; dx0 = wx; dy0 = wy; dx1 = wx; dy1 = wy;
   } else if (e->button() == Qt::RightButton) {
     dragMode = 1; dx0 = dx1 = wx; dy0 = dy1 = wy; previewN = 0;  // 右键: 发射
   } else if (e->button() == Qt::LeftButton) {
@@ -635,8 +639,10 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
   if (dragMode == 1) {
     dx1 = wx; dy1 = wy;
     previewN = sim::preview(dx0, dy0, (dx1 - dx0) * 2.f, (dy1 - dy0) * 2.f, 1.f / 60.f, 480, P->g);
-  } else if (dragMode == 2 || dragMode == 4) {
+  } else if (dragMode == 2) {
     dr = hypotf(wx - dcx, wy - dcy);
+  } else if (dragMode == 4) {
+    dx1 = wx; dy1 = wy;   // 速度向量终点 (起点=团中心 dcx,dcy)
   } else if (dragMode == 3) {
     float w = (float)width(), h = (float)height();
     float sx = (float)e->localPos().x() - panSX;
@@ -660,10 +666,11 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
     spawnCloud(dcx, dcy, std::max(dr, 0.05f), xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), &cnt);
     sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
   } else if (dragMode == 4) {
-    // 功能3: 带速度粒子团
+    // 功能3: 带速度粒子团。速度 = 拖动向量 (dx1-dx0, dy1-dy0) × 系数; 半径用默认
     static std::vector<float> xs, ys, vxs, vys, ms;
     int cnt = 0;
-    spawnVelCloud(dcx, dcy, std::max(dr, 0.05f), xs, ys, vxs, vys, ms, &cnt);
+    float cvx = (dx1 - dx0) * 2.f, cvy = (dy1 - dy0) * 2.f;   // 与发射单粒子同系数
+    spawnVelCloud(dcx, dcy, 0.3f, cvx, cvy, xs, ys, vxs, vys, ms, &cnt);
     sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
   }
   dragMode = 0;
@@ -694,15 +701,22 @@ void GLView::buildAimLines() {
     }
     seg(dcx - 0.03f, dcy, dcx + 0.03f, dcy);
     seg(dcx, dcy - 0.03f, dcx, dcy + 0.03f);
-  } else if (dragMode == 1) {
-    seg(dx0, dy0, dx1, dy1);
-    float ddx = dx1 - dx0, ddy = dy1 - dy0;
+  } else if (dragMode == 1 || dragMode == 4) {
+    // 发射瞄准线 (1) / 粒子团速度箭头 (4): 起点→终点 + 箭头翼
+    float x0 = (dragMode == 4) ? dcx : dx0, y0 = (dragMode == 4) ? dcy : dy0;
+    seg(x0, y0, dx1, dy1);
+    float ddx = dx1 - x0, ddy = dy1 - y0;
     float len = hypotf(ddx, ddy);
     if (len > 1e-6f) {
       float ux = ddx / len, uy = ddy / len, nx = -uy, ny = ux;
       float hs = std::min(0.035f, len * 0.25f);
       seg(dx1, dy1, dx1 - (ux + nx) * hs * 2, dy1 - (uy + ny) * hs * 2);
       seg(dx1, dy1, dx1 - (ux - nx) * hs * 2, dy1 - (uy - ny) * hs * 2);
+    }
+    if (dragMode == 4) {
+      // 团中心十字标记
+      seg(dcx - 0.03f, dcy, dcx + 0.03f, dcy);
+      seg(dcx, dcy - 0.03f, dcx, dcy + 0.03f);
     }
   }
   lineCount = (int)lineBuf.size() / 2;
