@@ -529,27 +529,28 @@ __global__ void k_merge_claim_light(const float* __restrict__ x, const float* __
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   int nH = cnt[0], nL = cnt[1];
   if (t >= nL) return;
-  // nH==0 (全轻, 星云场景): map 是恒等映射, 直接用原下标 —— 避免 x[map[j]] 的
-  // 随机访存 (实测 200k 体比直接下标慢 ~30%)。
-  int i = (nH == 0) ? t : map[nH + t];
-  float xi = x[i], yi = y[i], ri = body_radius(m[i], rho);
-  // 轻 × 重: 重天体认领接触的轻天体 (owner[light] = heavy, 链向更小下标递减)
+  int ct = nH + t;                              // 当前轻天体的压缩下标
+  // nH==0: map 恒等, 压缩下标==原下标, 直接读避免 x[map[]] 随机访存
+  int oi = (nH == 0) ? t : map[ct];
+  float xi = x[oi], yi = y[oi], ri = body_radius(m[oi], rho);
+  // 轻 × 重: 重天体 (压缩下标 h < ct) 认领接触的轻天体 → owner[ct] = h (递减)
   for (int h = 0; h < nH; h++) {
     int j = map[h];
     float dx = x[j] - xi, dy = y[j] - yi;
     float rr = ri + body_radius(m[j], rho);
     if (dx * dx + dy * dy >= rr * rr) continue;
-    if (!atomicCAS(alive + i, 1, 0)) continue;
-    owner[i] = j;
+    if (!atomicCAS(alive + ct, 1, 0)) continue;
+    owner[ct] = h;                               // 轻的根 = 重天体压缩下标 h
   }
-  // 轻 × 轻: 只认领轻段内下标更大者
+  // 轻 × 轻: 压缩下标小者认领大者 → owner[nH+j2] = ct (递减)
   for (int j2 = t + 1; j2 < nL; j2++) {
-    int j = (nH == 0) ? j2 : map[nH + j2];
+    int cj = nH + j2;
+    int j = (nH == 0) ? j2 : map[cj];
     float dx = x[j] - xi, dy = y[j] - yi;
     float rr = ri + body_radius(m[j], rho);
     if (dx * dx + dy * dy >= rr * rr) continue;
-    if (!atomicCAS(alive + j, 1, 0)) continue;
-    owner[j] = i;
+    if (!atomicCAS(alive + cj, 1, 0)) continue;
+    owner[cj] = ct;                              // 被认领轻的根 = 当前轻压缩下标
   }
 }
 
@@ -580,17 +581,19 @@ __global__ void k_merge_claim_pair(const float* __restrict__ x, const float* __r
                                    const int* __restrict__ map,
                                    int* owner, int* alive, float rho) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
-  int n = cnt[0];   // 重段长度
+  int n = cnt[0];   // 重段长度 (压缩下标 0..n-1)
   if (t >= n) return;
-  int i = map[base + t];
-  float xi = x[i], yi = y[i], ri = body_radius(m[i], rho);
+  int oi = map[base + t];                       // 原下标 (仅用于读 x/y/m)
+  float xi = x[oi], yi = y[oi], ri = body_radius(m[oi], rho);
+  // 认领方向: 压缩下标小者 (t) 认领大者 (j2) → owner[j2] = t (j2 的根是 t)。
+  // alive/owner 全程压缩下标; 链严格递减 (j2 > t) 必终止。
   for (int j2 = t + 1; j2 < n; j2++) {
-    int j = map[base + j2];
-    float dx = x[j] - xi, dy = y[j] - yi;
-    float rr = ri + body_radius(m[j], rho);
+    int oj = map[base + j2];
+    float dx = x[oj] - xi, dy = y[oj] - yi;
+    float rr = ri + body_radius(m[oj], rho);
     if (dx * dx + dy * dy >= rr * rr) continue;
-    if (!atomicCAS(alive + j, 1, 0)) continue;
-    owner[j] = i;
+    if (!atomicCAS(alive + j2, 1, 0)) continue;  // 被认领者 j2 的 alive (压缩下标)
+    owner[j2] = t;                               // j2 的根 = t (压缩下标)
   }
 }
 
@@ -613,6 +616,7 @@ __global__ void k_merge_scatter(const float* __restrict__ x, const float* __rest
                                 const float* __restrict__ vx, const float* __restrict__ vy,
                                 const float* __restrict__ m, int n,
                                 const int* __restrict__ cnt,
+                                const int* __restrict__ map,
                                 const int* __restrict__ owner,
                                 double* acc) {              // 每根 5 个 double: [m, m*x, m*y, m*vx, m*vy]
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -620,13 +624,15 @@ __global__ void k_merge_scatter(const float* __restrict__ x, const float* __rest
   if (i >= lim || i >= n) return;
   int r = owner[i];
   if (r < 0) r = i;
-  double mi = (double)m[i];
+  // 分段路径: i/r 是压缩下标, 读 x/y/m 用 map 还原; 快速路径 (cnt=null) i 即原下标
+  int oi = cnt ? map[i] : i;
+  double mi = (double)m[oi];
   double* a = acc + 5 * (size_t)r;
   atomicAdd(a + 0, mi);
-  atomicAdd(a + 1, mi * x[i]);
-  atomicAdd(a + 2, mi * y[i]);
-  atomicAdd(a + 3, mi * vx[i]);
-  atomicAdd(a + 4, mi * vy[i]);
+  atomicAdd(a + 1, mi * x[oi]);
+  atomicAdd(a + 2, mi * y[oi]);
+  atomicAdd(a + 3, mi * vx[oi]);
+  atomicAdd(a + 4, mi * vy[oi]);
 }
 
 // writeback: 累加器结果写回紧凑缓冲。只有质量 > 0 的根才是存活者。
@@ -1072,7 +1078,7 @@ void merge() {
     CK(cudaMemset(d_cnt + 4, 0, 4));
     k_merge_claim_fast<<<G, 256>>>(dPX, dPY, dMS, g_n, lm, d_owner, d_alive, g_rho);
     k_merge_resolve<<<G, 256>>>(d_owner, g_n, nullptr);
-    k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, nullptr, d_owner, d_acc);
+    k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, nullptr, nullptr, d_owner, d_acc);
     k_merge_writeback<<<G, 256>>>(d_acc, g_n, nullptr, dPX, dPY, dVX, dVY, dMS,
                                   nullptr, dPX2, dPY2, dVX2, dVY2, dMS2,
                                   d_cnt + 4, g_maxN);
@@ -1118,7 +1124,7 @@ void merge() {
   // ---- 4) resolve → scatter → writeback (规模 g_n 上界, kernel 内按 cnt 截断) ----
   k_merge_resolve<<<G, 256>>>(d_owner, g_n, d_cnt);
   MERGE_LAP("resolve");
-  k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, d_cnt, d_owner, d_acc);
+  k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, d_cnt, d_map, d_owner, d_acc);
   MERGE_LAP("scatter");
   k_merge_writeback<<<G, 256>>>(d_acc, g_n, d_cnt, dPX, dPY, dVX, dVY, dMS,
                                 d_keep, dPX2, dPY2, dVX2, dVY2, dMS2,
