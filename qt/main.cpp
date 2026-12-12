@@ -18,6 +18,10 @@
 #include <QWheelEvent>
 #include <QImage>
 #include <QFileDialog>
+#include <QSplitter>
+#include <QFileInfo>
+#include <QDateTime>
+#include <QInputDialog>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
@@ -83,6 +87,18 @@ static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
+// ---- 功能3: 带速度的粒子团放置 ----
+static bool g_cloudMulti = false;     // false=单团(跟随拖拽半径), true=多团(固定数量散布)
+static int g_cloudCount = 200;        // 多团模式: 团数 (对数滑块 10~5000)
+static float g_cloudMass = 1.0f;      // 单粒子质量 (对数滑块 0.1~100)
+static float g_cloudSpeed = 0.35f;    // 切向速度系数
+// ---- 功能4: 保存历史 ----
+struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time; };
+static std::vector<SaveEntry> g_saveHistory;
+static QLabel* g_histLabel = nullptr;  // 左侧底部历史显示
+static void refreshHistLabel();
+// ---- 功能5: 面板宽度 ----
+static int g_panelWidth = 280;
 static int g_benchN = 0;
 static double g_benchSecs = 0;
 
@@ -181,6 +197,37 @@ static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) /
 // 星云粒子数: 1e3..g_nebulaMax 对数映射 (上限 = 引擎显存估算的最大容量, main 里更新)
 static float sliderToNebulaN(int t) { return 1000.f * powf((float)g_nebulaMax / 1000.f, t / 100.f); }
 static int nebulaNToSlider(float n) { return (int)lroundf(logf(std::max(1000.f, n) / 1000.f) / logf((float)g_nebulaMax / 1000.f) * 100.f); }
+// 粒子团数量: 10..5000 对数映射
+static float sliderToCloudCount(int t) { return 10.f * powf(500.f, t / 100.f); }
+static int cloudCountToSlider(float n) { return (int)lroundf(logf(std::max(10.f, n) / 10.f) / logf(500.f) * 100.f); }
+// 粒子团单粒子质量: 0.1..100 对数映射
+static float sliderToCloudMass(int t) { return 0.1f * powf(1000.f, t / 100.f); }
+static int cloudMassToSlider(float m) { return (int)lroundf(logf(std::max(0.1f, m) / 0.1f) / logf(1000.f) * 100.f); }
+
+// ---- 保存历史 ----
+static void refreshHistLabel() {
+  if (!g_histLabel) return;
+  if (g_saveHistory.empty()) { g_histLabel->setText(QString::fromUtf8("保存历史: (空)")); return; }
+  QString s = QString::fromUtf8("保存历史 (%1):\n").arg(g_saveHistory.size());
+  int show = std::min<int>(8, g_saveHistory.size());
+  for (int i = 0; i < show; i++) {
+    const auto& e = g_saveHistory[i];
+    s += QString::fromUtf8("  %1  n=%2  %3\n").arg(e.name, QString::number(e.n), e.time);
+  }
+  if ((int)g_saveHistory.size() > show) s += QString::fromUtf8("  … 共 %1 条").arg(g_saveHistory.size());
+  g_histLabel->setText(s);
+}
+static void recordSave(const QString& path, qint64 bytes, int n) {
+  SaveEntry e;
+  e.path = path;
+  e.name = QFileInfo(path).completeBaseName();   // 默认显示名 = 文件名去扩展
+  e.bytes = bytes;
+  e.n = n;
+  e.time = QDateTime::currentDateTime().toString("HH:mm:ss");
+  g_saveHistory.insert(g_saveHistory.begin(), e);   // 最新在前
+  if (g_saveHistory.size() > 50) g_saveHistory.pop_back();
+  refreshHistLabel();
+}
 // 粒子密度 ρ: 0.01..100 对数映射 (ρ=1 为原版碰撞体积, 居中)
 static constexpr float RHO_MIN = 0.01f, RHO_MAX = 100.f;
 static float sliderToRho(int t) { return RHO_MIN * powf(RHO_MAX / RHO_MIN, t / 100.f); }
@@ -224,6 +271,9 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   void releaseGL();
   void buildAimLines();
   void spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs, float* vyvs, float* ms, int* cnt);
+  // 功能3: 带速度的粒子团 (单团=拖拽半径内; 多团=固定数量散布)
+  void spawnVelCloud(float cx, float cy, float r, std::vector<float>& xs, std::vector<float>& ys,
+                     std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt);
   void toWorld(QPointF pos, float* wx, float* wy);
 
   Params* P;
@@ -421,6 +471,45 @@ static double urand() {
   return (double)(g_rng >> 11) / 9007199254740992.0;
 }
 
+// 功能3: 带速度的粒子团。单团: 半径 r 内撒 g_cloudCount 个; 多团: g_cloudCount 个小团散布在 r 内。
+// 每粒子带切向速度 (绕团心), 质量 = g_cloudMass。
+void GLView::spawnVelCloud(float cx, float cy, float r, std::vector<float>& xs, std::vector<float>& ys,
+                           std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt) {
+  float R = std::max(r, 0.05f);
+  int total = std::max(1, g_cloudCount);
+  xs.clear(); ys.clear(); vxs.clear(); vys.clear(); ms.clear();
+  xs.reserve(total); ys.reserve(total); vxs.reserve(total); vys.reserve(total); ms.reserve(total);
+  if (!g_cloudMulti) {
+    // 单团: total 个粒子均匀撒在半径 R 内, 绕 (cx,cy) 切向速度
+    for (int i = 0; i < total; i++) {
+      double a = urand() * 6.283185307179586;
+      float rr = R * sqrtf((float)urand());
+      float vt = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+      xs.push_back(cx + rr * cosf((float)a)); ys.push_back(cy + rr * sinf((float)a));
+      vxs.push_back(-sinf((float)a) * vt); vys.push_back(cosf((float)a) * vt);
+      ms.push_back(g_cloudMass);
+    }
+  } else {
+    // 多团: total 个小团, 团心散布在半径 R 内, 每团 ~30 粒子
+    const int per = 30;
+    float subR = std::max(0.03f, R * 0.15f);
+    for (int c = 0; c < total; c++) {
+      double ca = urand() * 6.283185307179586;
+      float cr = R * sqrtf((float)urand());
+      float ccx = cx + cr * cosf((float)ca), ccy = cy + cr * sinf((float)ca);
+      for (int i = 0; i < per; i++) {
+        double a = urand() * 6.283185307179586;
+        float rr = subR * sqrtf((float)urand());
+        float vt = g_cloudSpeed * rr * (1.f + ((float)urand() - 0.5f) * 0.5f);
+        xs.push_back(ccx + rr * cosf((float)a)); ys.push_back(ccy + rr * sinf((float)a));
+        vxs.push_back(-sinf((float)a) * vt); vys.push_back(cosf((float)a) * vt);
+        ms.push_back(g_cloudMass);
+      }
+    }
+  }
+  *cnt = (int)xs.size();
+}
+
 void GLView::spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs,
                         float* vyvs, float* ms, int* cnt) {
   float R = std::max(r, 0.05f);
@@ -528,6 +617,8 @@ void GLView::mousePressEvent(QMouseEvent* e) {
   float wx, wy; toWorld(e->localPos(), &wx, &wy);
   if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ShiftModifier)) {
     dragMode = 2; dcx = wx; dcy = wy; dr = 0;              // Shift+左键: 星云团
+  } else if (e->button() == Qt::RightButton && (e->modifiers() & Qt::ShiftModifier)) {
+    dragMode = 4; dcx = wx; dcy = wy; dr = 0;              // Shift+右键: 带速度粒子团 (功能3)
   } else if (e->button() == Qt::RightButton) {
     dragMode = 1; dx0 = dx1 = wx; dy0 = dy1 = wy; previewN = 0;  // 右键: 发射
   } else if (e->button() == Qt::LeftButton) {
@@ -543,7 +634,7 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
   if (dragMode == 1) {
     dx1 = wx; dy1 = wy;
     previewN = sim::preview(dx0, dy0, (dx1 - dx0) * 2.f, (dy1 - dy0) * 2.f, 1.f / 60.f, 480, P->g);
-  } else if (dragMode == 2) {
+  } else if (dragMode == 2 || dragMode == 4) {
     dr = hypotf(wx - dcx, wy - dcy);
   } else if (dragMode == 3) {
     float w = (float)width(), h = (float)height();
@@ -566,6 +657,12 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
     static std::vector<float> xs(2000), ys(2000), vxs(2000), vys(2000), ms(2000);
     int cnt = 0;
     spawnCloud(dcx, dcy, std::max(dr, 0.05f), xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), &cnt);
+    sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
+  } else if (dragMode == 4) {
+    // 功能3: 带速度粒子团
+    static std::vector<float> xs, ys, vxs, vys, ms;
+    int cnt = 0;
+    spawnVelCloud(dcx, dcy, std::max(dr, 0.05f), xs, ys, vxs, vys, ms, &cnt);
     sim::add_bodies(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), cnt);
   }
   dragMode = 0;
@@ -806,9 +903,11 @@ static void do_save(const char* path, bool fromUi = false) {
   if (!fp) { fprintf(stderr, "SAVE %s FAILED (cannot open)\n", p); fflush(stderr); return; }
   int days = sim::save_state(fp);
   fclose(fp);
+  long bytes = days >= 0 ? (12 + (long)sim::count() * 20) : 0;
   fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, days >= 0 ? "ok" : "FAILED",
-          sim::count(), (int)lround(g_simDays), days >= 0 ? (long)(12 + (long)sim::count() * 20) : 0L);
+          sim::count(), (int)lround(g_simDays), bytes);
   fflush(stderr);
+  if (days >= 0) recordSave(QString::fromUtf8(p), bytes, sim::count());   // 功能4: 记入历史
 }
 
 // 从已打开的流读档; srcDesc 仅用于日志
@@ -915,7 +1014,7 @@ int main(int argc, char** argv) {
            : g_nowindow ? std::min<long long>(std::max((long long)g_nebulaN, 65536LL), g_nebulaMax)
            : (long long)g_nebulaMax;
   if (g_bench && (long long)g_benchN > g_nebulaMax)
-    fprintf(stderr, "warning: --bench %d 超过引擎上限 %d, 已钳制\n", g_benchN, g_nebulaMax);
+    fprintf(stderr, "warning: --bench %d 超过引擎上限 %lld, 已钳制\n", g_benchN, g_nebulaMax);
   sim::init((int)capN);
   dbg_phase("sim-init");
 
@@ -977,8 +1076,10 @@ int main(int argc, char** argv) {
   root->setContentsMargins(0, 0, 0, 0);
   root->setSpacing(0);
 
-  auto* panel = new QWidget(&win);
-  panel->setFixedWidth(280);
+  // 功能5: QSplitter 使面板宽度可调 (拖动分隔条); 初始 g_panelWidth
+  auto* splitter = new QSplitter(Qt::Horizontal, &win);
+  auto* panel = new QWidget(splitter);
+  panel->setMinimumWidth(180);
   auto* pv = new QVBoxLayout(panel);
   pv->setContentsMargins(14, 14, 14, 12);
   dbg_phase("panel-layout");
@@ -1145,6 +1246,45 @@ int main(int argc, char** argv) {
     if (g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
   });
 
+  // ---- 功能3: 带速度粒子团 (Shift+右键放置) ----
+  dbg_phase("velcloud");
+  auto* rowVm = new QHBoxLayout();
+  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("多团"), panel);
+  cbVmMulti->setChecked(g_cloudMulti);
+  cbVmMulti->setToolTip(QString::fromUtf8("单团: 拖拽半径内撒一批粒子\n多团: 固定数量的小团散布在拖拽半径内"));
+  rowVm->addWidget(cbVmMulti);
+  auto* labVmCnt = new QLabel(QString::fromUtf8("数量"), panel);
+  rowVm->addWidget(labVmCnt);
+  auto* sVmCnt = new QSlider(Qt::Horizontal, panel);
+  sVmCnt->setRange(0, 100);
+  sVmCnt->setValue(cloudCountToSlider(g_cloudCount));
+  auto* vVmCnt = new QLabel(panel);
+  vVmCnt->setMinimumWidth(48);
+  vVmCnt->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  vVmCnt->setStyleSheet("color:#7f92b5;");
+  rowVm->addWidget(sVmCnt, 1); rowVm->addWidget(vVmCnt);
+  pv->addLayout(rowVm);
+  auto syncVmCnt = [&]() { vVmCnt->setText(QString::number((int)g_cloudCount)); };
+  syncVmCnt();
+  QObject::connect(cbVmMulti, &QCheckBox::toggled, [&](bool on) { g_cloudMulti = on; });
+  QObject::connect(sVmCnt, &QSlider::valueChanged, [&](int v) { g_cloudCount = (int)lroundf(sliderToCloudCount(v)); syncVmCnt(); });
+
+  auto* rowVm2 = new QHBoxLayout();
+  auto* labVmM = new QLabel(QString::fromUtf8("单粒子质量"), panel);
+  rowVm2->addWidget(labVmM);
+  auto* sVmM = new QSlider(Qt::Horizontal, panel);
+  sVmM->setRange(0, 100);
+  sVmM->setValue(cloudMassToSlider(g_cloudMass));
+  auto* vVmM = new QLabel(panel);
+  vVmM->setMinimumWidth(48);
+  vVmM->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  vVmM->setStyleSheet("color:#7f92b5;");
+  rowVm2->addWidget(sVmM, 1); rowVm2->addWidget(vVmM);
+  pv->addLayout(rowVm2);
+  auto syncVmM = [&]() { vVmM->setText(QString::number(g_cloudMass, 'g', 3)); };
+  syncVmM();
+  QObject::connect(sVmM, &QSlider::valueChanged, [&](int v) { g_cloudMass = sliderToCloudMass(v); syncVmM(); });
+
   dbg_phase("presets");
   auto* presets = new QHBoxLayout();
   const char* names[4] = {"双星", "八字三体", "星团", "星云"};
@@ -1163,19 +1303,48 @@ int main(int argc, char** argv) {
   g_stats->setStyleSheet("color:#7f92b5; border-top:1px solid #1b2a44; padding-top:8px;");
   pv->addWidget(g_stats);
   pv->addStretch(1);
-  auto* hint = new QLabel(QString::fromUtf8("左键拖动=移动视野 · 右键拖动=发射 · Shift+左键=撒星云 · 滚轮=缩放"), panel);
+  auto* hint = new QLabel(QString::fromUtf8("左键拖动=移动视野 · 右键拖动=发射 · Shift+左键=撒星云 · Shift+右键=带速度粒子团 · 滚轮=缩放"), panel);
   hint->setStyleSheet("color:#53637f; font-size:11px;");
   hint->setWordWrap(true);
   pv->addWidget(hint);
 
-  root->addWidget(panel);
+  // 功能4: 保存历史 (左侧底部)。双击重命名最近条目。
+  g_histLabel = new QLabel(panel);
+  g_histLabel->setStyleSheet("color:#64769a; font-size:10px; border-top:1px solid #1b2a44; padding-top:6px;");
+  g_histLabel->setWordWrap(true);
+  g_histLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+  pv->addWidget(g_histLabel);
+  refreshHistLabel();
+  // 双击历史标签 → 重命名最新条目 (显示名称, 不影响实际文件)
+  struct HistDblClick : QObject {
+    bool eventFilter(QObject* obj, QEvent* ev) override {
+      if (ev->type() == QEvent::MouseButtonDblClick && !g_saveHistory.empty()) {
+        bool ok = false;
+        QString name = QInputDialog::getText(nullptr, QString::fromUtf8("重命名存档"),
+            QString::fromUtf8("显示名称:"), QLineEdit::Normal,
+            g_saveHistory[0].name, &ok);
+        if (ok && !name.isEmpty()) { g_saveHistory[0].name = name; refreshHistLabel(); }
+        return true;
+      }
+      return QObject::eventFilter(obj, ev);
+    }
+  };
+  g_histLabel->installEventFilter(new HistDblClick);
+  g_histLabel->setToolTip(QString::fromUtf8("双击重命名最近一条存档的显示名称"));
+
+  // 功能5: splitter 组装 (面板 | 视图), 初始宽度 g_panelWidth
+  splitter->addWidget(panel);
   sim::set_preview_exact(g_prevexact);
   auto* view = new GLView(&P, &win);
   g_view = view;
-  view->setMinimumSize(640, 420);
+  view->setMinimumSize(400, 300);
   view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
   dbg_phase("view-added");
-  root->addWidget(view, 1);
+  splitter->addWidget(view);
+  splitter->setStretchFactor(0, 0);
+  splitter->setStretchFactor(1, 1);
+  splitter->setSizes({g_panelWidth, 900});
+  root->addWidget(splitter);
 
   auto* timer = new QTimer(&win);
   QObject::connect(timer, &QTimer::timeout, [&]() { view->update(); });
