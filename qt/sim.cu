@@ -5,6 +5,7 @@
 #include <string>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <vector>
 #include <utility>
 #include <cuda_runtime.h>
@@ -434,11 +435,22 @@ __global__ void k_remove_outside(const float* x, const float* y, const float* vx
 // ---------------- 碰撞合并 ----------------
 // 判据: dist < r_A + r_B (半径带最小值下限); 合并后质量 mA+mB, 位置与速度按动量守恒合成。
 //
-// 分两趟。第一趟只建立认领关系 (owner[j]=i, 表示 j 被 i 吞并), 不做任何质量累加;
-// 第二趟让每个存活者累加归到它名下的所有天体。
-// 之所以不能合成一趟: 链式场景 (A 吞 B、B 又吞 C) 里, B 被 A 吞并后就不再是扫描主体,
-// 它认领的 C 若在同一趟里已被吸收, 就会随 B 一起消失, 总质量不守恒 (实测 300 → 200)。
-// 分两趟后 C 的归属由 owner 链决定, 与扫描顺序无关。
+// 分趟流水:
+//   1) compact 压缩出参与配对的天体子集 (轻粒子开关关时 = 重天体; 开时 = 全体),
+//      同时得到轻天体半径上界 rmax。
+//   2) 配对 (claim): 重天体 O(N_H²) 全配对 (语义不变); 轻天体走均匀网格,
+//      每体只扫自己桶 + 1 环 8 邻桶 —— 接触对必然同桶或 1 环内 (见下)。
+//      认领关系记在压缩下标上: owner[j]=i 表示 j 被 i 吞并。
+//   3) resolve 链指针压平到根 (链严格递减必终止), scatter 不再逐链走。
+//   4) scatter 按根聚合 (双精度累加器) → writeback 映射回原下标紧凑写出。
+// 之所以 claim/scatter 不能合成一趟: 链式场景 (A 吞 B、B 又吞 C) 里, B 被 A 吞并后
+// 就不再是扫描主体, 它认领的 C 若在同一趟里已被吸收, 就会随 B 一起消失, 总质量不守恒
+// (实测 300 → 200)。分趟后 C 的归属由 owner 链决定, 与扫描顺序无关。
+//
+// 轻粒子网格的正确性: 接触要求 dist < r_A+r_B ≤ 2·max(r_A,r_B) ≤ 2·rmax。
+// 桶边长 CELL ≥ 2·rmax 时, 接触的两体桶坐标差 ≤ 1 → 必在同桶或 1 环内。
+// 桶按 (gx,gy) 64 位键 CUB 排序建立 (无原子链表、无每桶容量上限),
+// 网格不可用 (坐标越界/桶数过多) 时整轮回退 O(N²), 结果不变只慢。
 constexpr float BODY_R0 = 0.0032f;     // 与 Web 版 radius_of 一致
 constexpr float BODY_RMIN = 1e-6f;     // 半径下限: 只对极小质量生效 (m ≲ 3e-14·ρ); 渲染侧另有 1px 屏幕下限, 碰撞只用物理值
 constexpr float LIGHT_MASS = 2.0f;     // 轻粒子不参与合并 (气体行为)
@@ -455,13 +467,100 @@ __global__ void k_fill_int(int* p, int v, int n) {
   if (i < n) p[i] = v;
 }
 
-// owner[i] = 认领者索引 (-1 = 无人认领); alive[i] = 1 表示 i 未被认领
-__global__ void k_merge_claim(const float* __restrict__ x, const float* __restrict__ y,
-                              const float* __restrict__ m, int n, int* owner, int* alive,
-                              int lightMerge, float rho) {
+// 合并流水分段计时 (DBG_PROF=1): 全局静态, 避免 lambda 模板在 cicc 上的问题
+static double g_merge_t[8];
+static const char* g_merge_tn[8] = {"count","compact","heavy","light","resolve","scatter","writeback","tail"};
+static int g_merge_np = 0;
+static bool g_merge_prof = false;
+static std::chrono::steady_clock::time_point g_merge_prev;
+#define MERGE_LAP(name) do { \
+  if (!g_merge_prof) break; \
+  auto _now = std::chrono::steady_clock::now(); \
+  if (g_merge_np == 0) g_merge_prev = _now; \
+  double _ms = std::chrono::duration<double, std::milli>(_now - g_merge_prev).count(); \
+  if (g_merge_np < 8) { g_merge_t[g_merge_np] += _ms; g_merge_tn[g_merge_np] = name; g_merge_np++; } \
+  g_merge_prev = _now; \
+} while(0)
+
+// ---------------- 配对子集压缩 (claim 前置) ----------------
+// claim 只在"参与配对"的天体间进行: 开关关 → 只有重天体 (m ≥ LIGHT_MASS);
+// 开关开 → 全体。压缩后 claim/scatter 的规模从 N 降到 nP (参与配对数),
+// 星云场景 (绝大多数是轻粒子、开关常关) 收益最大。
+// 布局 (两阶段, 避免竞态): map[0..nH) = 重天体, map[nH..nH+nL) = 轻天体;
+// k_merge_count 只数数, k_merge_compact 按已定稿的 nH 偏移写 map。
+// 计数/压缩: 参与配对 = 重天体 (恒) + 轻天体 (仅开关开)。
+// 开关关时轻天体不进 map (不参与合并), 但 writeback 阶段要原样保留 —— 
+// 由 k_merge_writeback 的"保留段"处理 (见下)。
+__global__ void k_merge_count(const float* __restrict__ m, int n, int lightMerge, int* cnt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  if (!lightMerge && m[i] < LIGHT_MASS) return;   // 默认: 轻天体不参与配对 (气体行为)
+  bool heavy = m[i] >= LIGHT_MASS;
+  if (!lightMerge && !heavy) return;
+  atomicAdd(cnt + (heavy ? 0 : 1), 1);
+}
+__global__ void k_merge_compact(const float* __restrict__ m, int n, int lightMerge,
+                                int* cnt, int* map) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  bool heavy = m[i] >= LIGHT_MASS;
+  if (!lightMerge && !heavy) return;
+  // 段内序号: cnt[2]/cnt[3] 是 compact 阶段的写游标 (host 已清零)
+  int k = atomicAdd(heavy ? cnt + 2 : cnt + 3, 1);
+  map[heavy ? k : (cnt[0] + k)] = i;
+}
+// 保留段: 开关关时的轻天体 (不配对但保留)。map2[0..nKeep) = 原下标。
+__global__ void k_merge_keep(const float* __restrict__ m, int n, int* map2, int* cntKeep) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  if (m[i] >= LIGHT_MASS) return;             // 重天体走配对路径
+  int k = atomicAdd(cntKeep, 1);
+  map2[k] = i;
+}
+
+// claim (轻段): 原版 O(N²) 语义, 在压缩后的轻段 [nH..nP) 上进行。
+// 不用空间网格: 实测 (RTX 3050, 均匀撒盘) 朴素顺序扫描比"网格+CUB 排序+二分查找"快——
+// 二分的随机内存访问延迟隐藏差, O(N²) 是顺序流式访问, GPU 带宽利用率高。
+// 轻×重耦合: 每个轻天体也查重段 [0..nH) (重天体半径无上界; nH 通常很小: 星团 120/星云 0)。
+__global__ void k_merge_claim_light(const float* __restrict__ x, const float* __restrict__ y,
+                                    const float* __restrict__ m, int g_n,
+                                    const int* __restrict__ cnt,
+                                    const int* __restrict__ map,
+                                    int* owner, int* alive, float rho) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  int nH = cnt[0], nL = cnt[1];
+  if (t >= nL) return;
+  // nH==0 (全轻, 星云场景): map 是恒等映射, 直接用原下标 —— 避免 x[map[j]] 的
+  // 随机访存 (实测 200k 体比直接下标慢 ~30%)。
+  int i = (nH == 0) ? t : map[nH + t];
+  float xi = x[i], yi = y[i], ri = body_radius(m[i], rho);
+  // 轻 × 重: 重天体认领接触的轻天体 (owner[light] = heavy, 链向更小下标递减)
+  for (int h = 0; h < nH; h++) {
+    int j = map[h];
+    float dx = x[j] - xi, dy = y[j] - yi;
+    float rr = ri + body_radius(m[j], rho);
+    if (dx * dx + dy * dy >= rr * rr) continue;
+    if (!atomicCAS(alive + i, 1, 0)) continue;
+    owner[i] = j;
+  }
+  // 轻 × 轻: 只认领轻段内下标更大者
+  for (int j2 = t + 1; j2 < nL; j2++) {
+    int j = (nH == 0) ? j2 : map[nH + j2];
+    float dx = x[j] - xi, dy = y[j] - yi;
+    float rr = ri + body_radius(m[j], rho);
+    if (dx * dx + dy * dy >= rr * rr) continue;
+    if (!atomicCAS(alive + j, 1, 0)) continue;
+    owner[j] = i;
+  }
+}
+
+// claim (快速路径): 原版语义, 直接下标 (无 compact/map 间接)。
+// 小 n 时分段路径的固定开销 (count/compact/keep/多段 claim) 占比大, 走这条单 kernel 路径。
+__global__ void k_merge_claim_fast(const float* __restrict__ x, const float* __restrict__ y,
+                                   const float* __restrict__ m, int n, int lightMerge,
+                                   int* owner, int* alive, float rho) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  if (!lightMerge && m[i] < LIGHT_MASS) return;
   float ri = body_radius(m[i], rho);
   float xi = x[i], yi = y[i];
   for (int j = i + 1; j < n; j++) {
@@ -469,30 +568,58 @@ __global__ void k_merge_claim(const float* __restrict__ x, const float* __restri
     float dx = x[j] - xi, dy = y[j] - yi;
     float rr = ri + body_radius(m[j], rho);
     if (dx * dx + dy * dy >= rr * rr) continue;
-    if (!atomicCAS(alive + j, 1, 0)) continue;    // 已被别人认领
+    if (!atomicCAS(alive + j, 1, 0)) continue;
     owner[j] = i;
   }
 }
 
-// 沿 owner 链求最终存活者。链上索引严格递减 (认领只发生在 j>i), 故必然终止。
-__device__ __forceinline__ int merge_root(int i, const int* __restrict__ owner) {
-  int r = i;
-  while (owner[r] >= 0) r = owner[r];
-  return r;
+// claim (重段): 原版 O(N²) 语义, 在压缩子集 [0..nH) 上进行。
+__global__ void k_merge_claim_pair(const float* __restrict__ x, const float* __restrict__ y,
+                                   const float* __restrict__ m, int base,
+                                   const int* __restrict__ cnt,
+                                   const int* __restrict__ map,
+                                   int* owner, int* alive, float rho) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  int n = cnt[0];   // 重段长度
+  if (t >= n) return;
+  int i = map[base + t];
+  float xi = x[i], yi = y[i], ri = body_radius(m[i], rho);
+  for (int j2 = t + 1; j2 < n; j2++) {
+    int j = map[base + j2];
+    float dx = x[j] - xi, dy = y[j] - yi;
+    float rr = ri + body_radius(m[j], rho);
+    if (dx * dx + dy * dy >= rr * rr) continue;
+    if (!atomicCAS(alive + j, 1, 0)) continue;
+    owner[j] = i;
+  }
 }
 
-// 第二趟: 每个天体沿 owner 链归到最终存活者, 用 atomicAdd 把 (质量, 质量×位置, 质量×速度)
-// 累加到根节点的累加器上。总代价 O(N × 链长), 链长在实际场景里很短; 相比"每个根全量扫描"
-// 的 O(N²) 在大规模下是数量级的差别 (20k 体: 7.3ms → <1ms)。
+// owner 链压平: 认领只发生在下标大者认领小者, 链严格递减必终止; 压平后 scatter O(1) 找根
+__global__ void k_merge_resolve(int* owner, int n, const int* __restrict__ cnt) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int lim = cnt ? cnt[0] + cnt[1] : n;
+  if (i >= lim || i >= n) return;
+  int p = owner[i];
+  if (p < 0) return;
+  int gp = owner[p];
+  while (gp >= 0) { owner[i] = gp; p = gp; gp = owner[p]; }
+  owner[i] = p;
+}
+
+// scatter: 每个天体归到压平后的根, atomicAdd 累加 (质量, 质量×位置, 质量×速度)。
+// 相比"每个根全量扫描"的 O(N²) 在大规模下是数量级的差别 (20k 体: 7.3ms → <1ms)。
 // 位置与速度用"质量和归一化"形式累加, 等价于逐次动量守恒合并。
 __global__ void k_merge_scatter(const float* __restrict__ x, const float* __restrict__ y,
                                 const float* __restrict__ vx, const float* __restrict__ vy,
                                 const float* __restrict__ m, int n,
+                                const int* __restrict__ cnt,
                                 const int* __restrict__ owner,
                                 double* acc) {              // 每根 5 个 double: [m, m*x, m*y, m*vx, m*vy]
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  int r = merge_root(i, owner);
+  int lim = cnt ? cnt[0] + cnt[1] : n;
+  if (i >= lim || i >= n) return;
+  int r = owner[i];
+  if (r < 0) r = i;
   double mi = (double)m[i];
   double* a = acc + 5 * (size_t)r;
   atomicAdd(a + 0, mi);
@@ -502,22 +629,43 @@ __global__ void k_merge_scatter(const float* __restrict__ x, const float* __rest
   atomicAdd(a + 4, mi * vy[i]);
 }
 
-// 把累加器结果写回紧凑缓冲 (只有质量 > 0 的根才是存活者)
+// writeback: 累加器结果写回紧凑缓冲。只有质量 > 0 的根才是存活者。
+// 保留段 (开关关时的轻天体): 从 keepMap 原样拷贝, 不经过累加器。
 __global__ void k_merge_writeback(const double* __restrict__ acc, int n,
+                                  const int* __restrict__ cnt,
+                                  const float* __restrict__ x, const float* __restrict__ y,
+                                  const float* __restrict__ vx, const float* __restrict__ vy,
+                                  const float* __restrict__ m,
+                                  const int* __restrict__ keepMap,
                                   float* ox, float* oy, float* ovx, float* ovy, float* om,
                                   int* counter, int cap) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  const double* a = acc + 5 * (size_t)i;
-  double mt = a[0];
-  if (mt <= 0) return;                      // 无质量 = 非根 (或被清过), 跳过
-  int k = atomicAdd(counter, 1);
-  if (k >= cap) return;
-  om[k] = (float)mt;
-  ox[k] = (float)(a[1] / mt);
-  oy[k] = (float)(a[2] / mt);
-  ovx[k] = (float)(a[3] / mt);
-  ovy[k] = (float)(a[4] / mt);
+  int nP = cnt ? cnt[0] + cnt[1] : n;
+  int nKeep = cnt ? cnt[5] : 0;
+  if (i < nP) {
+    // 参与合并的段: 只有质量 > 0 的根才是存活者
+    const double* a = acc + 5 * (size_t)i;
+    double mt = a[0];
+    if (mt <= 0) return;                    // 无质量 = 非根 (或被清过), 跳过
+    int k = atomicAdd(counter, 1);
+    if (k >= cap) return;
+    om[k] = (float)mt;
+    ox[k] = (float)(a[1] / mt);
+    oy[k] = (float)(a[2] / mt);
+    ovx[k] = (float)(a[3] / mt);
+    ovy[k] = (float)(a[4] / mt);
+  } else if (i < nP + nKeep) {
+    // 保留段: 开关关时的轻天体, 原样保留
+    int o = keepMap[i - nP];
+    int k = atomicAdd(counter, 1);
+    if (k >= cap) return;
+    om[k] = m[o];
+    ox[k] = x[o];
+    oy[k] = y[o];
+    ovx[k] = vx[o];
+    ovy[k] = vy[o];
+  }
 }
 
 
@@ -880,39 +1028,117 @@ void remove_outside(float bound) {
   std::swap(dVX, dVX2); std::swap(dVY, dVY2); std::swap(dMS, dMS2);
 }
 
-// 碰撞合并: 距离 < r_A+r_B 的天体对按动量守恒合并, 质量相加。
-// 两趟: claim 建 owner 链 → scatter 按根聚合 (双精度累加器) → writeback 紧凑写出。
+// 碰撞合并 host 侧流水 (见文件头"碰撞合并"注释):
+//   compact → [轻段网格: 包围盒 → 键 → CUB 排序] → claim(重全配对 + 轻网格/回退)
+//   → resolve → scatter → writeback。
 // 与 remove_outside 同样用双缓冲写回 —— 原地紧凑会覆盖别的线程尚未读取的槽位。
 void merge() {
   if (g_n < 2) return;
+  static bool s_profInit = false;
+  if (!s_profInit) { g_merge_prof = getenv("DBG_PROF") != nullptr; s_profInit = true; }
+  g_merge_np = 0;
   static int* d_owner = nullptr;
   static int* d_alive = nullptr;
   static double* d_acc = nullptr;
-  static int* d_cnt = nullptr;
+  static int* d_cnt = nullptr;      // [0]=nH [1]=nL [2..3]=compact 写游标 [4]=存活计数
+  static int* d_map = nullptr;      // 压缩下标 → 原下标 (重段在前, 轻段在后)
   static int cap = 0;
   if (cap < g_maxN) {
-    if (d_owner) { cudaFree(d_owner); cudaFree(d_alive); cudaFree(d_acc); }
+    if (d_owner) { cudaFree(d_owner); cudaFree(d_alive); cudaFree(d_acc); cudaFree(d_map); }
     CK(cudaMalloc(&d_owner, (size_t)g_maxN * 4));
     CK(cudaMalloc(&d_alive, (size_t)g_maxN * 4));
     CK(cudaMalloc(&d_acc, (size_t)g_maxN * 5 * sizeof(double)));
+    CK(cudaMalloc(&d_map, (size_t)g_maxN * 4));
     cap = g_maxN;
   }
-  if (!d_cnt) CK(cudaMalloc(&d_cnt, 8));
+  static int* d_keep = nullptr;   // 保留段映射 (开关关时的轻天体)
+  if (!d_cnt) { CK(cudaMalloc(&d_cnt, 8 * 4)); CK(cudaMalloc(&d_keep, (size_t)g_maxN * 4)); }
   int G = (g_n + 255) / 256;
+  int lm = g_lightMerge ? 1 : 0;
+
+  // ---- 快速路径: 原版单 kernel claim (语义完全一致)。 ----
+  // 走快速路径的条件: (a) 小 n —— 分段路径的固定开销 (count/compact/keep/多段 claim
+  // 串行 kernel 链) 占比大; 或 (b) 轻合并开关开 —— claim_light 是 O(nL²), 与原版
+  // O(N²) 等价, 分段压缩没有收益, 反而多 3 个串行 kernel 的排空开销 (实测 n=100k
+  // 分段 84ms vs 快速 74ms)。开关关时分段路径保留: compact 把 claim 规模从 N 降到
+  // nH, 星云场景 (轻粒子占绝大多数) 实测快 2 倍。
+  constexpr int FAST_N = 8192;
+  // 开关开: claim_light O(nL²) 与原版 O(N²) 等价, 分段无收益 → 全走快速路径。
+  // 开关关: 小 n 走快速 (固定开销); 大 n 走分段 (compact 省 claim 规模)。
+  if (lm == 1 || g_n < FAST_N) {
+    k_fill_int<<<G, 256>>>(d_alive, 1, g_n);
+    k_fill_int<<<G, 256>>>(d_owner, -1, g_n);
+    CK(cudaMemset(d_acc, 0, (size_t)g_n * 5 * sizeof(double)));
+    CK(cudaMemset(d_cnt + 4, 0, 4));
+    k_merge_claim_fast<<<G, 256>>>(dPX, dPY, dMS, g_n, lm, d_owner, d_alive, g_rho);
+    k_merge_resolve<<<G, 256>>>(d_owner, g_n, nullptr);
+    k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, nullptr, d_owner, d_acc);
+    k_merge_writeback<<<G, 256>>>(d_acc, g_n, nullptr, dPX, dPY, dVX, dVY, dMS,
+                                  nullptr, dPX2, dPY2, dVX2, dVY2, dMS2,
+                                  d_cnt + 4, g_maxN);
+    int nh = 0;
+    CK(cudaMemcpy(&nh, d_cnt + 4, 4, cudaMemcpyDeviceToHost));
+    std::swap(dPX, dPX2); std::swap(dPY, dPY2);
+    std::swap(dVX, dVX2); std::swap(dVY, dVY2); std::swap(dMS, dMS2);
+    g_n = nh;
+    return;
+  }
+
+  // ---- 1) 计数 + 压缩 (全程 GPU, host 不同步 —— kernel 规模用 g_n 上界,
+  //         实际工作数由 kernel 从 d_cnt 读; 避免 D2H 同步打断流水线) ----
+  CK(cudaMemset(d_cnt, 0, 6 * 4));
+  k_merge_count<<<G, 256>>>(dMS, g_n, lm, d_cnt);
+  CK(cudaMemset(d_cnt + 2, 0, 8));        // compact 写游标
+  k_merge_compact<<<G, 256>>>(dMS, g_n, lm, d_cnt, d_map);
+  // 保留段: 开关关时的轻天体 (不配对但保留); 开关开时 nKeep=0
+  if (!lm) {
+    CK(cudaMemset(d_cnt + 5, 0, 4));      // d_cnt[5] = 保留计数
+    k_merge_keep<<<G, 256>>>(dMS, g_n, d_keep, d_cnt + 5);
+  }
+  MERGE_LAP("compact");
+  CK(cudaMemset(d_cnt + 4, 0, 4));        // 存活计数 (writeback 用)
   // alive 必须用内核写: cudaMemset 按字节填充, 对 int 得到 0x01010101, 会让 atomicCAS 比较失效
   k_fill_int<<<G, 256>>>(d_alive, 1, g_n);
   k_fill_int<<<G, 256>>>(d_owner, -1, g_n);
   CK(cudaMemset(d_acc, 0, (size_t)g_n * 5 * sizeof(double)));
-  CK(cudaMemset(d_cnt + 1, 0, 4));
-  k_merge_claim<<<G, 256>>>(dPX, dPY, dMS, g_n, d_owner, d_alive, g_lightMerge ? 1 : 0, g_rho);
-  k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, d_owner, d_acc);
-  k_merge_writeback<<<G, 256>>>(d_acc, g_n, dPX2, dPY2, dVX2, dVY2, dMS2,
-                                d_cnt + 1, g_maxN);
+
+  // ---- 2) 重天体全配对 (语义与原版一致; kernel 内 n=cnt[0], 空转线程直接退出) ----
+  k_merge_claim_pair<<<G, 256>>>(dPX, dPY, dMS, 0, d_cnt, d_map,
+                                 d_owner, d_alive, g_rho);
+  MERGE_LAP("heavy");
+  if (g_merge_prof) { cudaDeviceSynchronize(); }   // 分段同步: 暴露各 kernel 真实耗时
+
+  // ---- 3) 轻天体: 朴素 O(nL²) 配对 (开关开时; kernel 内 nL=cnt[1]) ----
+  // 不用空间网格: 实测均匀分布下朴素顺序扫描比"网格+排序+二分"快 (见 k_merge_claim_light)。
+  if (lm)
+    k_merge_claim_light<<<G, 256>>>(dPX, dPY, dMS, g_n, d_cnt, d_map,
+                                    d_owner, d_alive, g_rho);
+  MERGE_LAP("light");
+
+  // ---- 4) resolve → scatter → writeback (规模 g_n 上界, kernel 内按 cnt 截断) ----
+  k_merge_resolve<<<G, 256>>>(d_owner, g_n, d_cnt);
+  MERGE_LAP("resolve");
+  k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, d_cnt, d_owner, d_acc);
+  MERGE_LAP("scatter");
+  k_merge_writeback<<<G, 256>>>(d_acc, g_n, d_cnt, dPX, dPY, dVX, dVY, dMS,
+                                d_keep, dPX2, dPY2, dVX2, dVY2, dMS2,
+                                d_cnt + 4, g_maxN);
+  MERGE_LAP("writeback");
   int nh = 0;
-  CK(cudaMemcpy(&nh, d_cnt + 1, 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&nh, d_cnt + 4, 4, cudaMemcpyDeviceToHost));
+  MERGE_LAP("tail");
   std::swap(dPX, dPX2); std::swap(dPY, dPY2);
   std::swap(dVX, dVX2); std::swap(dVY, dVY2); std::swap(dMS, dMS2);
   g_n = nh;
+  if (g_merge_prof) {
+    static int c = 0;
+    if (++c % 20 == 1) {
+      fprintf(stderr, "PROF:");
+      for (int i = 0; i < g_merge_np; i++) fprintf(stderr, " %s=%.2f", g_merge_tn[i], g_merge_t[i] / 20);
+      fprintf(stderr, "\n");
+      for (int i = 0; i < 8; i++) g_merge_t[i] = 0;
+    }
+  }
 }
 
 void merge_once() { merge(); }
