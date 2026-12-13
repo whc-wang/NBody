@@ -42,8 +42,9 @@ void fill_render_buffer(float* mapped, int cap);
 Stats stats();
 int count();
 float max_speed();   // 当前最大速率, 供自动限速用
-// 速率的 q 分位数 (0..1; 0.75 = 上四分位数)。直方图近似 (256 bin, bin 内线性插值),
-// 相比 max_speed 不被尾部加热粒子主导, 限速判据更稳定。
+// 相对速率的 q 分位数 (0..1; 0.75 = 上四分位数)。先按网格估计局域平均流速,
+// 再统计 |v - v_local| 的直方图分位数 (256 bin, bin 内线性插值)。
+// 整体漂移/旋转/膨胀属于局域共同运动, 不触发限速; 只限制粒子相对邻近流体的运动。
 float speed_percentile(float q);
 
 // 碰撞合并开关: 默认只有重天体 (m >= 2) 参与; 打开后轻粒子 (星云/撒团) 也合并

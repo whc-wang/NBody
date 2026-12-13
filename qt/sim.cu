@@ -676,18 +676,102 @@ __global__ void k_merge_writeback(const double* __restrict__ acc, int n,
 
 
 
-// 速率直方图 (分位数的第一步): 每块先在共享内存聚合再 atomicAdd 到全局, 降低争用
-__global__ void k_hist_speed(const float* __restrict__ vx, const float* __restrict__ vy,
-                             int n, unsigned* bins, float inv, int nb) {
+
+// 最大速度平方 + 位置 AABB 一次归约。AABB 用于给"局域流速网格"定域, 避免用 bound
+// (可能远大于实际云团) 导致网格过粗、局域平均退化成全局平均。
+// 排序编码: float 位模式按 IEEE 顺序比较 (负数取反, 正数翻符号位)。
+__host__ __device__ inline unsigned fenc(float f) {
+#ifdef __CUDA_ARCH__
+  unsigned u = __float_as_uint(f);
+#else
+  unsigned u;
+  memcpy(&u, &f, 4);
+#endif
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+__host__ __device__ inline float fdec(unsigned u) {
+  u = (u & 0x80000000u) ? (u ^ 0x80000000u) : ~u;
+#ifdef __CUDA_ARCH__
+  return __uint_as_float(u);
+#else
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+#endif
+}
+// out: [0]=v²max, [1]=xmin, [2]=xmax, [3]=ymin, [4]=ymax (后四者编码为有序 unsigned)
+__global__ void k_frame_stats(const float* __restrict__ x, const float* __restrict__ y,
+                              const float* __restrict__ vx, const float* __restrict__ vy,
+                              int n, unsigned* out) {
+  __shared__ unsigned sv[256], sx0[256], sx1[256], sy0[256], sy1[256];
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  unsigned v2 = 0, x0 = 0xFFFFFFFFu, x1 = 0u, y0 = 0xFFFFFFFFu, y1 = 0u;
+  if (i < n) {
+    float a = vx[i], b = vy[i];
+    v2 = __float_as_uint(a * a + b * b);
+    x0 = x1 = fenc(x[i]);
+    y0 = y1 = fenc(y[i]);
+  }
+  int t = threadIdx.x;
+  sv[t] = v2; sx0[t] = x0; sx1[t] = x1; sy0[t] = y0; sy1[t] = y1;
+  __syncthreads();
+  for (int off = 128; off > 0; off >>= 1) {
+    if (t < off) {
+      int j = t + off;
+      sv[t] = max(sv[t], sv[j]);
+      sx0[t] = min(sx0[t], sx0[j]); sx1[t] = max(sx1[t], sx1[j]);
+      sy0[t] = min(sy0[t], sy0[j]); sy1[t] = max(sy1[t], sy1[j]);
+    }
+    __syncthreads();
+  }
+  if (t == 0) {
+    atomicMax(out + 0, sv[0]);
+    atomicMin(out + 1, sx0[0]); atomicMax(out + 2, sx1[0]);
+    atomicMin(out + 3, sy0[0]); atomicMax(out + 4, sy1[0]);
+  }
+}
+
+// 局域平均流速: 每个网格单元累加 (Σvx, Σvy, 计数), 供相对速率扣除共同流动。
+// 流动是光滑场, 大 N 时按 stride 抽样估计即可 (采样均值是格内均值的无偏估计),
+// 避免百万体每帧 300 万次原子加。
+__global__ void k_grid_flow(const float* __restrict__ x, const float* __restrict__ y,
+                            const float* __restrict__ vx, const float* __restrict__ vy,
+                            int ns, int stride, float4* cells, int gd,
+                            float xmin, float ymin, float invCell) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  if (j >= ns) return;
+  int i = j * stride;
+  int cx = (int)((x[i] - xmin) * invCell);
+  int cy = (int)((y[i] - ymin) * invCell);
+  cx = cx < 0 ? 0 : (cx >= gd ? gd - 1 : cx);
+  cy = cy < 0 ? 0 : (cy >= gd ? gd - 1 : cy);
+  float4* c = cells + cy * gd + cx;
+  atomicAdd(&c->x, vx[i]);
+  atomicAdd(&c->y, vy[i]);
+  atomicAdd(&c->z, 1.f);
+}
+
+// 相对速率直方图: v_rel = |v - v_cell|
+__global__ void k_hist_speed_rel(const float* __restrict__ x, const float* __restrict__ y,
+                                 const float* __restrict__ vx, const float* __restrict__ vy,
+                                 int n, const float4* __restrict__ cells, int gd,
+                                 float xmin, float ymin, float invCell,
+                                 unsigned* bins, float inv, int nb) {
   __shared__ unsigned sm[256];
   for (int i = threadIdx.x; i < nb; i += blockDim.x) sm[i] = 0;
   __syncthreads();
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx < n) {
-    float a = vx[idx], b = vy[idx];
-    float v = sqrtf(a * a + b * b);
-    int bin = (int)(v * inv);
+    int cx = (int)((x[idx] - xmin) * invCell);
+    int cy = (int)((y[idx] - ymin) * invCell);
+    cx = cx < 0 ? 0 : (cx >= gd ? gd - 1 : cx);
+    cy = cy < 0 ? 0 : (cy >= gd ? gd - 1 : cy);
+    float4 c = cells[cy * gd + cx];
+    float invc = c.z > 0.f ? 1.f / c.z : 0.f;
+    float a = vx[idx] - c.x * invc, b = vy[idx] - c.y * invc;
+    int bin = (int)(sqrtf(a * a + b * b) * inv);
     if (bin >= nb) bin = nb - 1;
+    if (bin < 0) bin = 0;
     atomicAdd(&sm[bin], 1u);
   }
   __syncthreads();
@@ -714,11 +798,12 @@ __global__ void k_max_speed2(const float* vx, const float* vy, int n, unsigned* 
 }
 
 __global__ void k_mom_sum(const float* vx, const float* vy, const float* m, int n,
-                          double* sx, double* sy) {
+                          double* sx, double* sy, double* sm) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   atomicAdd(sx, (double)vx[i] * m[i]);
   atomicAdd(sy, (double)vy[i] * m[i]);
+  atomicAdd(sm, (double)m[i]);
 }
 __global__ void k_mom_sub(float* vx, float* vy, double px, double py, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1229,18 +1314,14 @@ int fetch_all(float* x, float* y, float* vx, float* vy, float* m, int cap) {
 void zero_momentum() {
   if (g_n == 0) return;
   static double* d_mom = nullptr;
-  if (!d_mom) CK(cudaMalloc(&d_mom, 16));
-  CK(cudaMemset(d_mom, 0, 16));
+  if (!d_mom) CK(cudaMalloc(&d_mom, 24));
+  CK(cudaMemset(d_mom, 0, 24));
   int G = (g_n + 255) / 256;
-  k_mom_sum<<<G, 256>>>(dVX, dVY, dMS, g_n, d_mom, d_mom + 1);
-  double mom[4];
-  CK(cudaMemcpy(mom, d_mom, 16, cudaMemcpyDeviceToHost));
-  double mt = 0;
-  {   // 总质量
-    std::vector<float> mh(g_n);
-    CK(cudaMemcpy(mh.data(), dMS, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
-    for (int i = 0; i < g_n; i++) mt += mh[i];
-  }
+  // 质量也在 GPU 上归约: 原来为求总质量把整个 m[] 拷回主机 (百万体 4MB, 千万体 40MB)
+  k_mom_sum<<<G, 256>>>(dVX, dVY, dMS, g_n, d_mom, d_mom + 1, d_mom + 2);
+  double mom[3];
+  CK(cudaMemcpy(mom, d_mom, 24, cudaMemcpyDeviceToHost));
+  double mt = mom[2];
   if (mt <= 0) return;
   k_mom_sub<<<G, 256>>>(dVX, dVY, mom[0] / mt, mom[1] / mt, g_n);
 }
@@ -1276,14 +1357,15 @@ Stats stats() {
   s.mode = g_mode;
   s.nodes = (g_mode == 1) ? T.hostNodes : 0;
   s.lastLevel = T.lastLevel;
-  static bool have = false;
-  if (!have && g_ev_timed) {
-    CK(cudaEventSynchronize(evB));
-    CK(cudaEventElapsedTime(&g_step_ms, evA, evB));
-    have = true;
+  // 非阻塞取耗时: 事件已完成才更新, 否则沿用上一帧数值。
+  // 原来的 cudaEventSynchronize 每帧都把主机卡到 merge 跑完, 白白丢掉一帧的 CPU/GPU 重叠。
+  if (g_ev_timed) {
+    cudaError_t e = cudaEventQuery(evB);
+    if (e == cudaSuccess) CK(cudaEventElapsedTime(&g_step_ms, evA, evB));
+    else if (e == cudaErrorNotReady) cudaGetLastError();   // 清掉 NotReady, 避免粘滞错误
+    else CK(e);
   }
   s.step_ms = g_step_ms;
-  have = false;
   return s;
 }
 
@@ -1303,28 +1385,61 @@ float max_speed() {
   return sqrtf(v2);
 }
 
-// 速率 q 分位数: 先归约 max 定 bin 范围, 再 256-bin 直方图, 主机侧 bin 内线性插值。
-// 误差上界 = bin 宽 = vmax/256, 对限速判据足够。
+// 相对速率 q 分位数。绝对速率会把"整个云团共同在动"也算进去 (整体漂移、旋转盘、
+// 哈勃膨胀流), 限速器于是随尺度/预设漂移、把整体演化拖慢。这里先按网格估出局域
+// 平均流速, 再统计 |v - v_local| 的分位数, 只对粒子相对邻近流体的运动限速。
+// 网格覆盖粒子实际 AABB (与 bound 无关), 每格平均约 16 个粒子。
 float speed_percentile(float q) {
   if (g_n == 0 || q <= 0.f) return 0.f;
-  if (q >= 1.f) return max_speed();
-  static unsigned* d_max = nullptr;
-  if (!d_max) CK(cudaMalloc(&d_max, 4));
-  CK(cudaMemset(d_max, 0, 4));
+  const int NB = 256;
+  static unsigned* d_fs = nullptr;     // [0]=v²max, [1..4]=AABB 有序编码
+  static float4* d_cells = nullptr;
+  static unsigned* d_bins = nullptr;
+  static int cellsCap = 0;
+  if (!d_fs) CK(cudaMalloc(&d_fs, 5 * 4));
+  if (!d_bins) CK(cudaMalloc(&d_bins, NB * 4));
+
+  // ① 一次归约取回 vmax + AABB (唯一需要同步的 20 字节)
+  // 初始化用异步 memset: cudaMemcpy(H2D) 是阻塞调用, 会先等前面排队的物理 kernel 跑完,
+  // 等于在帧首多插一次全流水线排空。
+  CK(cudaMemsetAsync(d_fs, 0, 20));
+  CK(cudaMemsetAsync(d_fs + 1, 0xFF, 4));
+  CK(cudaMemsetAsync(d_fs + 3, 0xFF, 4));
   int G = (g_n + 255) / 256;
-  k_max_speed2<<<G, 256>>>(dVX, dVY, g_n, d_max);
-  unsigned u = 0;
-  CK(cudaMemcpy(&u, d_max, 4, cudaMemcpyDeviceToHost));
+  k_frame_stats<<<G, 256>>>(dPX, dPY, dVX, dVY, g_n, d_fs);
+  unsigned h[5];
+  CK(cudaMemcpy(h, d_fs, sizeof(h), cudaMemcpyDeviceToHost));
   float v2;
-  memcpy(&v2, &u, 4);
+  memcpy(&v2, &h[0], 4);
   float vmax = sqrtf(v2);
   if (vmax <= 0.f) return 0.f;
 
-  static unsigned* d_bins = nullptr;
-  const int NB = 256;
-  if (!d_bins) CK(cudaMalloc(&d_bins, NB * 4));
+  // ② 网格域: 粒子实际范围外扩 2%, 退化时按 1 处理
+  float xmin = fdec(h[1]), xmax = fdec(h[2]), ymin = fdec(h[3]), ymax = fdec(h[4]);
+  float half = 0.5f * fmaxf(xmax - xmin, ymax - ymin);
+  if (!(half > 0.f)) half = 1.f;
+  half *= 1.02f;
+  float cx0 = 0.5f * (xmin + xmax) - half, cy0 = 0.5f * (ymin + ymax) - half;
+  int gd = (int)lroundf(sqrtf((float)g_n / 16.f));
+  gd = gd < 8 ? 8 : (gd > 96 ? 96 : gd);
+  float invCell = (float)gd / (2.f * half);
+  int NC = gd * gd;
+  if (cellsCap < NC) {
+    if (d_cells) CK(cudaFree(d_cells));
+    CK(cudaMalloc(&d_cells, (size_t)NC * sizeof(float4)));
+    cellsCap = NC;
+  }
+  CK(cudaMemset(d_cells, 0, (size_t)NC * sizeof(float4)));
+  int stride = g_n > 131072 ? (g_n + 131071) / 131072 : 1;   // 最多采样 ~131k 个粒子
+  int ns = (g_n + stride - 1) / stride;
+  k_grid_flow<<<(ns + 255) / 256, 256>>>(dPX, dPY, dVX, dVY, ns, stride, d_cells, gd,
+                                         cx0, cy0, invCell);
+
+  // ③ 相对速率直方图。量程 2·vmax (|v - v_local| ≤ |v| + |v_local| ≤ 2·vmax)
   CK(cudaMemset(d_bins, 0, NB * 4));
-  k_hist_speed<<<G, 256>>>(dVX, dVY, g_n, d_bins, (float)NB / vmax, NB);
+  float range = 2.f * vmax;
+  k_hist_speed_rel<<<G, 256>>>(dPX, dPY, dVX, dVY, g_n, d_cells, gd, cx0, cy0, invCell,
+                               d_bins, (float)NB / range, NB);
   unsigned hb[NB];
   CK(cudaMemcpy(hb, d_bins, NB * 4, cudaMemcpyDeviceToHost));
   double target = (double)g_n * q;
@@ -1332,11 +1447,11 @@ float speed_percentile(float q) {
   for (int b = 0; b < NB; b++) {
     if (cum + (double)hb[b] >= target) {
       double frac = hb[b] > 0 ? (target - cum) / hb[b] : 0;
-      return (float)(((b + frac) / NB) * vmax);
+      return (float)(((b + frac) / NB) * range);
     }
     cum += hb[b];
   }
-  return vmax;
+  return range;
 }
 
 void set_preview_exact(bool on) { g_prevExact = on; }
