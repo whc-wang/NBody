@@ -28,6 +28,7 @@ float *dPX, *dPY, *dVX, *dVY, *dMS;
 float2 *dA = nullptr;      // 交错加速度 (8B/体): BH 随机写回只需 1 个 sector, 去 unscatter
 float *dPX2, *dPY2, *dVX2, *dVY2, *dMS2;  // remove_outside 双缓冲: 原地紧凑会覆盖尚未读取的槽位 → 坐标跳变
 int   *dSP = nullptr;              // 粒子种类 (粒子物理模式用; 引力模式恒 0)
+int   *dClaim = nullptr;           // 湮灭配对占用标记 (每步清零)
 float *dPB = nullptr;              // 预览轨迹
 int   g_pnc = 0;
 float *hPB = nullptr;
@@ -247,6 +248,33 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
   }
   float invm = (mi > 1e-9f) ? 1.f / mi : 0.f;
   if (active) a[i] = make_float2(fx * invm, fy * invm);
+}
+
+// 正负电子对湮灭: e+ + e- → 2γ。就地转成光子 (sp=4), 动量守恒: 质心速度 ± 背向发射。
+// 本内核无 __syncthreads, 可安全提前 return。每个无序对由较低下标 i 处理, claim 原子占用防重复。
+__global__ void k_annihilate(const float* __restrict__ x, const float* __restrict__ y,
+                             float* vx, float* vy, int* sp, int* claim,
+                             int n, float rAnn2, float cph) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  int si = sp[i];
+  if (si != 2 && si != 3) return;                 // 只处理 e- (2) / e+ (3)
+  for (int j = i + 1; j < n; j++) {
+    int sj = sp[j];
+    if (!((si == 2 && sj == 3) || (si == 3 && sj == 2))) continue;
+    float dx = x[j] - x[i], dy = y[j] - y[i];
+    float d2 = dx * dx + dy * dy;
+    if (d2 > rAnn2) continue;
+    if (atomicCAS(&claim[i], 0, 1) != 0) return;               // i 已被占用
+    if (atomicCAS(&claim[j], 0, 1) != 0) { claim[i] = 0; return; }  // j 被占, 回滚
+    float r = sqrtf(d2) + 1e-6f;
+    float nx = dx / r, ny = dy / r;
+    float vcx = 0.5f * (vx[i] + vx[j]), vcy = 0.5f * (vy[i] + vy[j]);
+    sp[i] = 4; sp[j] = 4;                                       // → 光子 γ
+    vx[i] = vcx + cph * nx; vy[i] = vcy + cph * ny;            // 背向发射 (质心系)
+    vx[j] = vcx - cph * nx; vy[j] = vcy - cph * ny;
+    return;
+  }
 }
 
 // ---------------- BH 内核 ----------------
@@ -1245,6 +1273,7 @@ void init(int maxN) {
   CK(cudaMalloc(&dMS2, (size_t)maxN * 4));
   CK(cudaMalloc(&dA, (size_t)maxN * 8));
   CK(cudaMalloc(&dSP, (size_t)maxN * 4));   // 粒子种类
+  CK(cudaMalloc(&dClaim, (size_t)maxN * 4)); // 湮灭配对占用标记
   CK(cudaMalloc(&dPB, 480 * 2 * 4));
   CK(cudaMallocHost(&hPB, 480 * 2 * 4));
   CK(cudaEventCreate(&evA)); CK(cudaEventCreate(&evB));
@@ -1254,6 +1283,7 @@ void shutdown() {
   T.freeAll();
   for (float* p : {dPX2, dPY2, dVX2, dVY2, dMS2}) if (p) cudaFree(p);
   if (dSP) { cudaFree(dSP); dSP = nullptr; }
+  if (dClaim) { cudaFree(dClaim); dClaim = nullptr; }
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
   if (g_leafMaxDev) { cudaFree(g_leafMaxDev); g_leafMaxDev = nullptr; }
   if (g_leafMaxHost) { cudaFreeHost(g_leafMaxHost); g_leafMaxHost = nullptr; }
@@ -1636,6 +1666,11 @@ void step(float dt, float g, float eps) {
   }
   int G = (g_n + 255) / 256;
   k_integrate<<<G, 256>>>(dPX, dPY, dVX, dVY, dA, g_n, dt);
+  if (g_particleMode) {
+    // 正负电子湮灭: e+ + e- (r<0.05) → 2γ
+    CK(cudaMemset(dClaim, 0, (size_t)g_n * 4));
+    k_annihilate<<<G, 256>>>(dPX, dPY, dVX, dVY, dSP, dClaim, g_n, 0.0025f, 1.2f);
+  }
   if (!g_particleMode) merge();
   CK(cudaEventRecord(evB));
   g_ev_timed = true;

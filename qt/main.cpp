@@ -199,6 +199,7 @@ void main(){
   v_col = (u_palette != 0) ? palette(v_kind) : colorOf(a_m);   // 粒子模式按种类上色, 引力模式按质量
 })";
 static const char* FS_BODY = R"(#version 330 core
+uniform float u_bright;
 in vec2 v_uv; in vec3 v_col; out vec4 o;
 void main(){
   float d2 = dot(v_uv, v_uv);
@@ -208,23 +209,24 @@ void main(){
   core = core*core*(3.0 - 2.0*core);     // 平滑核
   float h = 1.0 - d;
   float glow = h*h*h*h * 0.6;            // 近似 exp(-4d)(1-d)*0.55 剖面
-  o = vec4(v_col*(core*1.3 + glow), 1.0);
+  o = vec4(v_col*(core*1.3 + glow) * u_bright, 1.0);
 })";
 static const char* FS_BODY_OLD = R"(#version 330 core
+uniform float u_bright;
 in vec2 v_uv; in vec3 v_col; out vec4 o;
 void main(){
   float d = length(v_uv);
   float core = smoothstep(0.22, 0.05, d);
   float glow = exp(-d*4.0)*(1.0-d)*0.55;
-  o = vec4(v_col*(core*1.3+glow), 1.0);
+  o = vec4(v_col*(core*1.3+glow) * u_bright, 1.0);
 })";
 static const char* FS_BODY_TEX = R"(#version 330 core
-uniform sampler2D u_sprite;
+uniform sampler2D u_sprite; uniform float u_bright;
 in vec2 v_uv; in vec3 v_col; out vec4 o;
 void main(){
   float d = length(v_uv);
   float g = texture(u_sprite, v_uv*0.5+0.5).r;
-  o = vec4(v_col*g, 1.0);
+  o = vec4(v_col*g*u_bright, 1.0);
 })";
 static const char* VS_LINE = R"(#version 330 core
 layout(location=0) in vec2 a_pos; uniform vec2 u_scale; uniform vec2 u_center;
@@ -417,7 +419,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   GLuint fbo[2] = {0, 0}, tex[2] = {0, 0};
   int tw = 0, th = 0;
   GLint uPrev, uMul, uDecay, uBodyScale, uBodyCenter, uBodyRMin, uBodyRho, uBodyQuad, uBodyCull, uLineScale, uLineCenter, uLineColor, uSprite;
-  GLint uPalette = -1, uRScale = -1;   // 粒子模式: 种类着色开关 + 半径倍率
+  GLint uPalette = -1, uRScale = -1, uBright = -1;   // 粒子模式: 种类着色开关 + 半径倍率 + 亮度
   bool interop = false;
   void* cudaRes = nullptr;          // cudaGraphicsResource_t
   std::vector<float> hostStage;     // staging 回退
@@ -494,6 +496,7 @@ void GLView::initializeGL() {
   uSprite = glGetUniformLocation(bodyProg, "u_sprite");
   uPalette = glGetUniformLocation(bodyProg, "u_palette");
   uRScale = glGetUniformLocation(bodyProg, "u_rscale");
+  uBright = glGetUniformLocation(bodyProg, "u_bright");
 
   glGenVertexArrays(1, &vaoQuad);
   glGenVertexArrays(1, &vaoBody);
@@ -1037,15 +1040,26 @@ void GLView::paintGL() {
   glUniform1i(uBodyCull, g_cull ? 1 : 0);
   // 粒子模式: 按种类上色 (颜色在着色器内硬编码) + 半径放大
   glUniform1i(uPalette, sim::particle_mode() ? 1 : 0);
-  glUniform1f(uRScale, sim::particle_mode() ? 6.0f : 1.0f);   // 粒子模式放大半径 (质量小→半径亚像素)
-  // 粒子种类 VBO: 预设切换时重传 (粒子模式无重排, 一次即可)
-  if (kindDirty && vboKind) {
-    int kc = std::min((int)kindHost.size(), kindCap);
-    if (kc > 0) {
-      glBindBuffer(GL_ARRAY_BUFFER, vboKind);
-      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)kc * 4, kindHost.data());
+  glUniform1f(uRScale, sim::particle_mode() ? 4.0f : 1.0f);   // 粒子模式半径略放大 (质量小→亚像素)
+  glUniform1f(uBright, sim::particle_mode() ? 0.42f : 1.0f);  // 粒子模式降低亮度/光晕 (叠加不饱和)
+  // 粒子种类 VBO: 粒子模式每帧同步 (湮灭会把 e+/e- 变成光子, 种类会变); 引力模式仅预设切换时
+  if (vboKind) {
+    if (sim::particle_mode()) {
+      int kc = std::min(n, kindCap);
+      if (kc > 0) {
+        kindHost.resize(kc);
+        sim::fetch_species(kindHost.data(), kc);
+        glBindBuffer(GL_ARRAY_BUFFER, vboKind);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)kc * 4, kindHost.data());
+      }
+    } else if (kindDirty) {
+      int kc = std::min((int)kindHost.size(), kindCap);
+      if (kc > 0) {
+        glBindBuffer(GL_ARRAY_BUFFER, vboKind);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)kc * 4, kindHost.data());
+      }
+      kindDirty = false;
     }
-    kindDirty = false;
   }
   if (!g_analytic) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, spriteTex); glUniform1i(uSprite, 0); }
   glBindVertexArray(vaoBody);
