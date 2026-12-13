@@ -26,6 +26,9 @@ int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
 // 带粒子种类 (species: 0=上夸克u 1=下夸克d 2=电子e- 3=正电子e+ 4=光子γ 5=胶子g 6=中微子ν)
 int add_bodies_kind(const float* x, const float* y, const float* vx, const float* vy,
                     const float* m, const int* species, int count);
+// 带种类 + 色荷 (color: 夸克 0/1/2=R/G/B, 非夸克 -1); 用于自然形成色单态重子
+int add_bodies_full(const float* x, const float* y, const float* vx, const float* vy,
+                    const float* m, const int* species, const int* color, int count);
 int add_body(float x, float y, float vx, float vy, float m);
 void zero_momentum();
 void remove_outside(float bound);

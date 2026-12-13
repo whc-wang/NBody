@@ -28,6 +28,7 @@ float *dPX, *dPY, *dVX, *dVY, *dMS;
 float2 *dA = nullptr;      // 交错加速度 (8B/体): BH 随机写回只需 1 个 sector, 去 unscatter
 float *dPX2, *dPY2, *dVX2, *dVY2, *dMS2;  // remove_outside 双缓冲: 原地紧凑会覆盖尚未读取的槽位 → 坐标跳变
 int   *dSP = nullptr;              // 粒子种类 (粒子物理模式用; 引力模式恒 0)
+int   *dColor = nullptr;           // 夸克色荷 0/1/2 (R/G/B); 非夸克 -1
 int   *dClaim = nullptr;           // 湮灭配对占用标记 (每步清零)
 float *dPB = nullptr;              // 预览轨迹
 int   g_pnc = 0;
@@ -54,7 +55,7 @@ __device__ __forceinline__ float spQ(int s) {
     default: return 0.f;        // γ/g/ν 中性
   }
 }
-__device__ __forceinline__ float spCol(int s) { return (s == 0 || s == 1 || s == 5) ? 1.f : 0.f; }
+__device__ __forceinline__ float spCol(int s) { return (s == 0 || s == 1) ? 1.f : 0.f; }  // 仅 u/d 夸克带色荷
 bool  g_particleMode = false;
 float g_pkE = 1.0f;        // 库仑耦合 (电磁精细结构常数对应项)
 float g_pkB = 0.15f;       // 磁场 (洛伦兹) 耦合
@@ -186,20 +187,22 @@ __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ 
 __global__ void k_particle(const float* __restrict__ x, const float* __restrict__ y,
                            const float* __restrict__ vx, const float* __restrict__ vy,
                            const float* __restrict__ m, const int* __restrict__ sp,
+                           const int* __restrict__ col,
                            float2* a, int n, float eps2,
                            float kE, float kB, float alphaS, float sigma, float kW,
                            float rConf, float rWeak) {
   __shared__ float sx[TBLK], sy[TBLK], svx[TBLK], svy[TBLK], sq[TBLK], scol[TBLK];
+  __shared__ int scolr[TBLK];   // 色荷 (R/G/B) 索引
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   // 关键: 不能 `if (i>=n) return;` —— 最后一个 block 的部分线程退出后,
   // 其余线程的 __syncthreads() 失效、共享 tile 中这些槽位未初始化 (garbage→NaN)。
   // 改为全部线程存活参与 barrier, 仅用 active 决定是否写回。
   const bool active = (i < n);
   float xi = 0.f, yi = 0.f, vxi = 0.f, vyi = 0.f, mi = 1.f;
-  int si = 0; float qi = 0.f, coli = 0.f;
+  int si = 0, ci = -1; float qi = 0.f, coli = 0.f;
   if (active) {
     xi = x[i]; yi = y[i]; vxi = vx[i]; vyi = vy[i]; mi = m[i]; si = sp[i];
-    qi = spQ(si); coli = spCol(si);
+    qi = spQ(si); coli = spCol(si); ci = col[i];
   }
   float fx = 0.f, fy = 0.f;   // 累计力
   for (int t0 = 0; t0 < n; t0 += TBLK) {
@@ -207,10 +210,10 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
     if (j < n) {
       sx[threadIdx.x] = x[j]; sy[threadIdx.x] = y[j];
       svx[threadIdx.x] = vx[j]; svy[threadIdx.x] = vy[j];
-      sq[threadIdx.x] = spQ(sp[j]); scol[threadIdx.x] = spCol(sp[j]);
+      sq[threadIdx.x] = spQ(sp[j]); scol[threadIdx.x] = spCol(sp[j]); scolr[threadIdx.x] = col[j];
     } else {
       sx[threadIdx.x] = 0.f; sy[threadIdx.x] = 0.f; svx[threadIdx.x] = 0.f;
-      svy[threadIdx.x] = 0.f; sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f;
+      svy[threadIdx.x] = 0.f; sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f; scolr[threadIdx.x] = -1;
     }
     __syncthreads();
     int cnt = min(TBLK, n - t0);
@@ -227,14 +230,20 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
       float crossv = svx[k] * dy - svy[k] * dx;
       float Bz = kB * qj * crossv * invr3;
       if (Bz != 0.f) { fx += qi * vyi * Bz; fy -= qi * vxi * Bz; }
-      // 强相互作用 (QCD 唯象): Cornell 势 V(r) = -4αs/(3r) + σr (吸引) + 短程排斥核 (有限尺寸/泡利)
-      //   → 形成有限尺度的色单态束缚态 (强子), 截断 rConf
+      // 强相互作用 (色单态唯象): 异色夸克 → Cornell 吸引 (可成色单态); 同色 → 排斥 (泡利/色排斥)
+      //   → 天然最多 3 个异色夸克成团 (重子): uud=质子, udd=中子
       if (coli != 0.f && scol[k] != 0.f) {
         float r = d2 * invr;   // sqrt(d2)
         if (r < rConf) {
           float fmag;
-          if (r > 0.10f) fmag = alphaS * invr * invr + sigma;    // 吸引 (库仑项 + 弦张力)
-          else           fmag = -30.f * (0.10f - r) / 0.10f;      // 排斥核 (防止塌缩到 r=0)
+          bool sameColor = (ci == scolr[k]);
+          if (sameColor) {
+            fmag = -50.f;                                        // 同色排斥 (阻止 >3 夸克成团)
+          } else if (r > 0.07f) {
+            fmag = alphaS * invr * invr + sigma;                 // 异色吸引 (库仑项 + 弦张力)
+          } else {
+            fmag = -30.f * (0.07f - r) / 0.07f;                  // 短程排斥核
+          }
           fx += fmag * dx / r; fy += fmag * dy / r;              // +dx 指向 j: fmag>0 吸引, fmag<0 排斥
         }
       }
@@ -1273,6 +1282,7 @@ void init(int maxN) {
   CK(cudaMalloc(&dMS2, (size_t)maxN * 4));
   CK(cudaMalloc(&dA, (size_t)maxN * 8));
   CK(cudaMalloc(&dSP, (size_t)maxN * 4));   // 粒子种类
+  CK(cudaMalloc(&dColor, (size_t)maxN * 4)); // 夸克色荷
   CK(cudaMalloc(&dClaim, (size_t)maxN * 4)); // 湮灭配对占用标记
   CK(cudaMalloc(&dPB, 480 * 2 * 4));
   CK(cudaMallocHost(&hPB, 480 * 2 * 4));
@@ -1283,6 +1293,7 @@ void shutdown() {
   T.freeAll();
   for (float* p : {dPX2, dPY2, dVX2, dVY2, dMS2}) if (p) cudaFree(p);
   if (dSP) { cudaFree(dSP); dSP = nullptr; }
+  if (dColor) { cudaFree(dColor); dColor = nullptr; }
   if (dClaim) { cudaFree(dClaim); dClaim = nullptr; }
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
   if (g_leafMaxDev) { cudaFree(g_leafMaxDev); g_leafMaxDev = nullptr; }
@@ -1301,18 +1312,27 @@ int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
   CK(cudaMemcpy(dVY + g_n, vy, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS + g_n, m, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemset(dSP + g_n, 0, (size_t)room * 4));   // 默认种类 0 (引力模式不用种类)
+  CK(cudaMemset(dColor + g_n, 0xFF, (size_t)room * 4));   // 默认色荷 -1 (非夸克)
   for (int i = 0; i < room; i++) if (m[i] >= LIGHT_MASS) g_heavyCount++;
   g_n += room;
   return room;
 }
 
-// 带粒子种类的批量追加 (粒子物理模式)
+// 带粒子种类 + 色荷的批量追加 (粒子物理模式)
+int add_bodies_full(const float* x, const float* y, const float* vx, const float* vy,
+                    const float* m, const int* species, const int* color, int count) {
+  int room = add_bodies(x, y, vx, vy, m, count);
+  if (room > 0) {
+    if (species) CK(cudaMemcpy(dSP + (g_n - room), species, (size_t)room * 4, cudaMemcpyHostToDevice));
+    if (color)   CK(cudaMemcpy(dColor + (g_n - room), color, (size_t)room * 4, cudaMemcpyHostToDevice));
+  }
+  return room;
+}
+
+// 带粒子种类的批量追加 (粒子物理模式; 色荷默认 -1)
 int add_bodies_kind(const float* x, const float* y, const float* vx, const float* vy,
                     const float* m, const int* species, int count) {
-  int room = add_bodies(x, y, vx, vy, m, count);
-  if (room > 0 && species)
-    CK(cudaMemcpy(dSP + (g_n - room), species, (size_t)room * 4, cudaMemcpyHostToDevice));
-  return room;
+  return add_bodies_full(x, y, vx, vy, m, species, nullptr, count);
 }
 
 int add_body(float x, float y, float vx, float vy, float m) {
@@ -1585,6 +1605,13 @@ int load_state(FILE* fp) {
   CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dSP, sps.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  // 色荷不存盘: 按夸克出现顺序循环赋 0/1/2 (合法的色单态着色), 非夸克 -1
+  {
+    std::vector<int> cols(n, -1);
+    int q = 0;
+    for (int i = 0; i < n; i++) if (sps[i] == 0 || sps[i] == 1) cols[i] = (q++) % 3;
+    CK(cudaMemcpy(dColor, cols.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  }
   g_heavyCount = 0;
   for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
@@ -1651,7 +1678,7 @@ void step(float dt, float g, float eps) {
     // 粒子物理模式: 直和四种力; 不做合并/建树 (小规模)
     g_mode = 2;
     g_treeValid = false;
-    k_particle<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, dSP, dA, g_n, e2,
+    k_particle<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, dSP, dColor, dA, g_n, e2,
                            g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, g_prConf, g_prWeak);
   } else if (g_n <= DIRECT_LIMIT) {
     g_mode = 0;

@@ -23,6 +23,7 @@
 #include <QDateTime>
 #include <QInputDialog>
 #include <QListWidget>
+#include <QComboBox>
 #include <QMenu>
 #include <QDir>
 #include <QFile>
@@ -99,13 +100,21 @@ static bool g_fromStdin = false;          // --load-from 是否来自 stdin (全
 static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
 static int g_universeN = 20000; // 宇宙预设初始粒子数 (独立滑块, 同星云对数映射)
-static int g_particleN = 800;   // 粒子物理预设目标粒子数 (小规模直和; 由簇数间接控制)
+static int g_particleN = 400;   // 粒子物理预设目标粒子数 (小规模直和; 由簇数间接控制)
 // 微观粒子力强度 (可由 UI 滑块调节)
 static float g_pkE = 0.05f;      // 库仑
 static float g_pAlphaS = 0.05f;  // 强作用 Cornell 库仑项
 static float g_pSigma = 0.5f;    // 强作用弦张力
 static float g_pkB = 0.005f;     // 洛伦兹 (磁场)
 static float g_pkW = 0.0002f;    // 弱作用
+// 发射设置 (右键拖动发射)
+static int  g_fireSpecies = 0;          // 0..5 = u/d/e-/e+/γ/ν
+static bool g_fireCluster = false;      // 粒子团模式
+static int  g_fireCount = 60;           // 团粒子数
+static int  g_fireRU = 45, g_fireRD = 30, g_fireRE = 25;  // 团内 u/d/e⁻ 比例 (%)
+static int  g_colorCounter = 0;         // 夸克色荷循环 (R/G/B)
+static const float g_spMass[7] = {0.6f, 0.6f, 0.2f, 0.2f, 0.02f, 0.02f, 0.01f};
+static const char* g_spName[6] = {"上夸克 u", "下夸克 d", "电子 e-", "正电子 e+", "光子 γ", "中微子 ν"};
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 // ---- 功能3: 带速度的粒子团放置 ----
@@ -681,6 +690,7 @@ void GLView::applyPreset(int which) {
   const float G = P->g;
   std::vector<float> x, y, vx, vy, m;
   std::vector<int> sp;                  // 粒子种类 (仅 which==5 填充)
+  std::vector<int> col;                 // 色荷 R/G/B=0/1/2, 非夸克 -1 (仅 which==5 填充)
   auto push = [&](float X, float Y, float VX, float VY, float M) {
     x.push_back(X); y.push_back(Y); vx.push_back(VX); vy.push_back(VY); m.push_back(M);
   };
@@ -758,7 +768,7 @@ void GLView::applyPreset(int which) {
     }
   } else if (which == 5) {     // 粒子物理 (test): 微观模拟 — 质子簇(u,u,d)+电子 + e+e- 对
     P->eps = 0.03f; P->bound = 10.f; P->zoom = 0.4f; P->timeScale = 0.3f;
-    sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f);
+    sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f);
     const float R = 2.0f;
     const float MU = 0.6f, MD = 0.6f, ME = 0.2f;
     int ncl = std::max(12, std::min(400, g_particleN / 5));
@@ -768,20 +778,21 @@ void GLView::applyPreset(int which) {
       const int qk[3] = {0, 0, 1};   // 质子 = u,u,d (净电荷 +1)
       for (int q = 0; q < 3; q++) {
         float a2 = (float)(urand() * 6.2831853) + q * 2.0944f;
-        float dr = 0.18f + 0.05f * (float)urand();
+        float dr = 0.06f + 0.02f * (float)urand();
         push(cx + dr * cosf(a2), cy + dr * sinf(a2), 0.f, 0.f, qk[q] ? MD : MU);
         sp.push_back(qk[q]);
+        col.push_back(q);              // 三个夸克分别 R/G/B → 色单态重子
       }
       float ea = (float)(urand() * 6.2831853), er = 0.5f + 0.2f * (float)urand();
       push(cx + er * cosf(ea), cy + er * sinf(ea), 0.f, 0.f, ME);
-      sp.push_back(2);   // 电子 (库仑吸引, 氢原子式)
+      sp.push_back(2); col.push_back(-1);   // 电子 (库仑吸引, 氢原子式)
     }
     int npair = std::max(4, ncl / 4);
     for (int i = 0; i < npair; i++) {
       float a = (float)(urand() * 6.2831853), r = R * sqrtf((float)urand());
       float X = r * cosf(a), Y = r * sinf(a);
-      push(X, Y, 0.f, 0.f, ME); sp.push_back(3);          // 正电子 e+
-      push(X + 0.4f, Y, 0.f, 0.f, ME); sp.push_back(2);   // 电子 e- (库仑束缚对)
+      push(X, Y, 0.f, 0.f, ME); sp.push_back(3); col.push_back(-1);          // 正电子 e+
+      push(X + 0.4f, Y, 0.f, 0.f, ME); sp.push_back(2); col.push_back(-1);   // 电子 e- (库仑束缚对)
     }
   } else {                     // 星云 (粒子数由滑块决定, 1e3~1e6)
     P->eps = 0.06f; P->bound = 50.f;   // 星云仍用较小边界, 保持 BH 包围盒紧凑
@@ -824,7 +835,7 @@ void GLView::applyPreset(int which) {
     }
   }
   if (which == 5 && (int)sp.size() == (int)x.size()) {
-    sim::add_bodies_kind(x.data(), y.data(), vx.data(), vy.data(), m.data(), sp.data(), (int)x.size());
+    sim::add_bodies_full(x.data(), y.data(), vx.data(), vy.data(), m.data(), sp.data(), col.data(), (int)x.size());
     kindHost = sp;        // 种类镜像 → 上传到 kind VBO
     kindDirty = true;
   } else {
@@ -878,8 +889,33 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
 void GLView::mouseReleaseEvent(QMouseEvent* e) {
   if (!dragMode) return;
   if (dragMode == 1) {
-    float mass = sliderToMass(P->massSlider);
-    sim::add_body(dx0, dy0, (dx1 - dx0) * 2.f, (dy1 - dy0) * 2.f, mass);
+    float vx = (dx1 - dx0) * 2.f, vy = (dy1 - dy0) * 2.f;
+    if (g_fireCluster) {
+      // 粒子团: 按 u/d/e⁻ 比例撒一批, 夸克循环赋色荷
+      int cnt = std::max(1, g_fireCount);
+      std::vector<float> xs(cnt), ys(cnt), vxs(cnt), vys(cnt), ms(cnt);
+      std::vector<int> sps(cnt), cols(cnt);
+      float ru = (float)g_fireRU, rd = (float)g_fireRD, re = (float)g_fireRE;
+      float sum = ru + rd + re; if (sum <= 0.f) { ru = rd = re = 1.f; sum = 3.f; }
+      for (int i = 0; i < cnt; i++) {
+        float a = (float)(urand() * 6.2831853), rad = 0.08f * sqrtf((float)urand());
+        xs[i] = dx0 + rad * cosf(a); ys[i] = dy0 + rad * sinf(a);
+        float t = (float)urand() * sum;
+        int k = (t < ru) ? 0 : (t < ru + rd ? 1 : 2);
+        sps[i] = k; ms[i] = g_spMass[k];
+        cols[i] = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+        vxs[i] = vx + 0.12f * ((float)urand() - 0.5f);
+        vys[i] = vy + 0.12f * ((float)urand() - 0.5f);
+      }
+      sim::add_bodies_full(xs.data(), ys.data(), vxs.data(), vys.data(), ms.data(), sps.data(), cols.data(), cnt);
+    } else {
+      // 单粒子: 选定种类
+      int k = g_fireSpecies;
+      float m = g_spMass[k];
+      int c = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+      float px = dx0, py = dy0;
+      sim::add_bodies_full(&px, &py, &vx, &vy, &m, &k, &c, 1);
+    }
     previewN = 0;
   } else if (dragMode == 2) {
     static std::vector<float> xs(2000), ys(2000), vxs(2000), vys(2000), ms(2000);
@@ -1419,7 +1455,7 @@ int main(int argc, char** argv) {
   dbg_phase("sliders-grid");
   auto* sTS = mkSlider(panel, 10, 300, 30, grid, 0, "时间流速", &tsV);   // 0.3× (粒子模式稳定步长)
   auto* sTr = mkSlider(panel, 2, 50, 12, grid, 1, "拖尾", &trV);
-  auto* sZoom = mkSlider(panel, 0, 100, 45, grid, 2, "缩放", &zoomV);
+  auto* sZoom = mkSlider(panel, 0, 100, 39, grid, 2, "缩放", &zoomV);   // ≈0.4× 框住粒子
   pv->addLayout(grid);
 
   auto syncLabels = [&]() {
@@ -1542,11 +1578,46 @@ int main(int argc, char** argv) {
     g_particleN = (int)lroundf(sliderToParticleN(v)); syncMicro();
     if (g_view && g_lastPreset == 5) g_view->applyPreset(5);
   });
-  QObject::connect(sKE, &QSlider::valueChanged, [&](int v) { g_pkE = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
-  QObject::connect(sAS, &QSlider::valueChanged, [&](int v) { g_pAlphaS = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
-  QObject::connect(sSG, &QSlider::valueChanged, [&](int v) { g_pSigma = v / 100.f * 5.f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
-  QObject::connect(sBK, &QSlider::valueChanged, [&](int v) { g_pkB = v / 100.f * 0.05f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
-  QObject::connect(sWK, &QSlider::valueChanged, [&](int v) { g_pkW = v / 100.f * 0.01f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
+  QObject::connect(sKE, &QSlider::valueChanged, [&](int v) { g_pkE = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
+  QObject::connect(sAS, &QSlider::valueChanged, [&](int v) { g_pAlphaS = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
+  QObject::connect(sSG, &QSlider::valueChanged, [&](int v) { g_pSigma = v / 100.f * 5.f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
+  QObject::connect(sBK, &QSlider::valueChanged, [&](int v) { g_pkB = v / 100.f * 0.05f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
+  QObject::connect(sWK, &QSlider::valueChanged, [&](int v) { g_pkW = v / 100.f * 0.01f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
+
+  // ---- 发射设置 (右键拖动发射) ----
+  auto* fireRow = new QHBoxLayout();
+  auto* labFire = new QLabel(QString::fromUtf8("发射"), panel);
+  labFire->setStyleSheet("color:#cfd8ea;");
+  auto* combo = new QComboBox(panel);
+  for (int i = 0; i < 6; i++) combo->addItem(QString::fromUtf8(g_spName[i]));
+  combo->setCurrentIndex(g_fireSpecies);
+  fireRow->addWidget(labFire); fireRow->addWidget(combo, 1);
+  pv->addLayout(fireRow);
+  QObject::connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), [](int idx) { g_fireSpecies = idx; });
+
+  auto* cbCluster = new QCheckBox(QString::fromUtf8("发射粒子团 (右键拖动)"), panel);
+  cbCluster->setChecked(g_fireCluster);
+  pv->addWidget(cbCluster);
+  QObject::connect(cbCluster, &QCheckBox::toggled, [](bool on) { g_fireCluster = on; });
+
+  auto* fgrid = new QGridLayout();
+  QLabel *fcnV, *ruV, *rdV, *reV;
+  auto* sFC = mkSlider(panel, 10, 300, g_fireCount, fgrid, 0, "团数量", &fcnV);
+  auto* sRU = mkSlider(panel, 0, 100, g_fireRU, fgrid, 1, "u 占比", &ruV);
+  auto* sRD = mkSlider(panel, 0, 100, g_fireRD, fgrid, 2, "d 占比", &rdV);
+  auto* sRE = mkSlider(panel, 0, 100, g_fireRE, fgrid, 3, "e⁻占比", &reV);
+  pv->addLayout(fgrid);
+  auto syncFire = [&]() {
+    fcnV->setText(QString::number(g_fireCount));
+    ruV->setText(QString::number(g_fireRU) + "%");
+    rdV->setText(QString::number(g_fireRD) + "%");
+    reV->setText(QString::number(g_fireRE) + "%");
+  };
+  syncFire();
+  QObject::connect(sFC, &QSlider::valueChanged, [&](int v) { g_fireCount = v; syncFire(); });
+  QObject::connect(sRU, &QSlider::valueChanged, [&](int v) { g_fireRU = v; syncFire(); });
+  QObject::connect(sRD, &QSlider::valueChanged, [&](int v) { g_fireRD = v; syncFire(); });
+  QObject::connect(sRE, &QSlider::valueChanged, [&](int v) { g_fireRE = v; syncFire(); });
 
   // 重置粒子 (按当前参数重建初始态)
   auto* bReset = new QPushButton(QString::fromUtf8("重置粒子"), panel);
