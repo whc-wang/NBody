@@ -24,6 +24,12 @@
 #include <QInputDialog>
 #include <QListWidget>
 #include <QMenu>
+#include <QDir>
+#include <QFile>
+#include <QRegularExpression>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QJsonDocument>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
@@ -101,6 +107,26 @@ struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time
 static std::vector<SaveEntry> g_saveHistory;
 static QListWidget* g_histList = nullptr;  // 左侧底部历史列表 (按最近保存排序)
 static void refreshHistList();
+static void saveHistoryToDisk();
+static void loadHistoryFromDisk();
+// GUI 存档目录: 放在可执行文件旁的 saves/ (与启动 cwd 无关, 保证重启后仍能找到)
+static QString savesDir() {
+  QString d = QCoreApplication::applicationDirPath() + "/saves";
+  QDir().mkpath(d);
+  return d;
+}
+// 保存到新文件: 名称消毒后作为文件名; 已存在则依次加 -1/-2… 后缀
+static QString uniqueSavePath(const QString& baseName) {
+  QString clean = baseName;
+  clean.replace(QRegularExpression(QString::fromUtf8("[\\\\/:*?\"<>|\\x00-\\x1f]")), "_");
+  clean = clean.trimmed();
+  if (clean.isEmpty()) clean = QString::fromUtf8("存档");
+  const QString dir = savesDir();
+  QString path = dir + "/" + clean + ".save";
+  int k = 1;
+  while (QFile::exists(path)) path = dir + "/" + QString::fromUtf8("%1-%2.save").arg(clean).arg(k++);
+  return path;
+}
 // ---- 功能5: 面板宽度 ----
 static int g_panelWidth = 280;
 static int g_benchN = 0;
@@ -256,6 +282,41 @@ static void recordSave(const QString& path, qint64 bytes, int n) {
   std::stable_sort(g_saveHistory.begin(), g_saveHistory.end(),
       [](const SaveEntry& a, const SaveEntry& b) { return a.msec > b.msec; });
   refreshHistList();
+  if (g_histList) saveHistoryToDisk();   // 仅 GUI 模式持久化 (无窗口 CLI 不写盘)
+}
+// 历史持久化: <saves>/history.json, 重启后恢复列表
+static QString historyJsonPath() { return savesDir() + "/history.json"; }
+static void saveHistoryToDisk() {
+  QJsonArray arr;
+  for (const auto& e : g_saveHistory) {
+    QJsonObject o;
+    o["path"] = e.path; o["name"] = e.name; o["bytes"] = (double)e.bytes;
+    o["n"] = e.n; o["time"] = e.time; o["msec"] = (double)e.msec;
+    arr.append(o);
+  }
+  QFile f(historyJsonPath());
+  if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+  f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+static void loadHistoryFromDisk() {
+  QFile f(historyJsonPath());
+  if (!f.open(QIODevice::ReadOnly)) return;
+  QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+  if (!doc.isArray()) return;
+  g_saveHistory.clear();
+  for (const QJsonValue& v : doc.array()) {
+    QJsonObject o = v.toObject();
+    SaveEntry e;
+    e.path = o["path"].toString();
+    e.name = o["name"].toString();
+    e.bytes = (qint64)o["bytes"].toDouble();
+    e.n = o["n"].toInt();
+    e.time = o["time"].toString();
+    e.msec = (qint64)o["msec"].toDouble();
+    if (!e.path.isEmpty()) g_saveHistory.push_back(e);
+  }
+  std::stable_sort(g_saveHistory.begin(), g_saveHistory.end(),
+      [](const SaveEntry& a, const SaveEntry& b) { return a.msec > b.msec; });
 }
 // 粒子密度 ρ: 0.01..100 对数映射 (ρ=1 为原版碰撞体积, 居中)
 static constexpr float RHO_MIN = 0.01f, RHO_MAX = 100.f;
@@ -1233,8 +1294,15 @@ int main(int argc, char** argv) {
   auto* bLoad = new QPushButton(QString::fromUtf8("导入"), panel);
   btns->addWidget(bSave); btns->addWidget(bLoad);
   QObject::connect(bSave, &QPushButton::clicked, [panel]() {
-    do_save(nullptr, true);
-    if (g_stats) g_stats->setText(QString::fromUtf8("已保存 nbody.save"));
+    // 弹框预填名称; 保存到 saves/ 下的新文件, 重名自动加后缀
+    QString def = QString::fromUtf8("存档_%1").arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss"));
+    bool ok = false;
+    QString name = QInputDialog::getText(panel, QString::fromUtf8("保存存档"),
+        QString::fromUtf8("名称:"), QLineEdit::Normal, def, &ok).trimmed();
+    if (!ok || name.isEmpty()) return;
+    QString path = uniqueSavePath(name);
+    do_save(path.toUtf8().constData(), true);
+    if (g_stats) g_stats->setText(QString::fromUtf8("已保存 %1").arg(QFileInfo(path).fileName()));
   });
   QObject::connect(bLoad, &QPushButton::clicked, [panel]() {
     QString fn = QFileDialog::getOpenFileName(panel, QString::fromUtf8("导入存档"), QString(),
@@ -1448,6 +1516,7 @@ int main(int argc, char** argv) {
   g_histList->setWordWrap(true);
   g_histList->setContextMenuPolicy(Qt::CustomContextMenu);
   pv->addWidget(g_histList);
+  loadHistoryFromDisk();   // 恢复上次会话保存的列表
   refreshHistList();
   // 打开一条存档 (双击 / 右键"打开"共用)
   auto openEntry = [](int idx) {
@@ -1487,10 +1556,11 @@ int main(int argc, char** argv) {
       bool ok = false;
       QString name = QInputDialog::getText(g_histList, QString::fromUtf8("重命名存档"),
           QString::fromUtf8("显示名称:"), QLineEdit::Normal, g_saveHistory[idx].name, &ok);
-      if (ok && !name.isEmpty()) { g_saveHistory[idx].name = name; refreshHistList(); }
+      if (ok && !name.isEmpty()) { g_saveHistory[idx].name = name; refreshHistList(); saveHistoryToDisk(); }
     } else if (act == aDel) {
       g_saveHistory.erase(g_saveHistory.begin() + idx);
       refreshHistList();
+      saveHistoryToDisk();
     }
   });
 

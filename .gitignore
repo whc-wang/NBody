@@ -9,6 +9,7 @@
 # 存档与临时输出 (测试/运行产物, 不入库)
 /qt/nbody.save
 /qt/*.save
+/qt/saves/
 /qt/err.log
 /qt/out.bin
 /tmp_*.bin
