@@ -22,6 +22,8 @@
 #include <QFileInfo>
 #include <QDateTime>
 #include <QInputDialog>
+#include <QListWidget>
+#include <QMenu>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
@@ -95,10 +97,10 @@ static float g_cloudMass = 1.0f;      // 单粒子质量 (对数滑块 0.1~100)
 static float g_cloudDensity = 1.0f;   // 星云密度 (滑块, 对数 0.1~100); ρ=1 时半径=基准 0.3 (未添加该功能时的表现)
 static constexpr float CLOUD_BASE_R = 0.3f;   // 密度=1 时的基准分布半径
 // ---- 功能4: 保存历史 ----
-struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time; };
+struct SaveEntry { QString path; QString name; qint64 bytes; int n; QString time; qint64 msec; };
 static std::vector<SaveEntry> g_saveHistory;
-static QLabel* g_histLabel = nullptr;  // 左侧底部历史显示
-static void refreshHistLabel();
+static QListWidget* g_histList = nullptr;  // 左侧底部历史列表 (按最近保存排序)
+static void refreshHistList();
 // ---- 功能5: 面板宽度 ----
 static int g_panelWidth = 280;
 static int g_benchN = 0;
@@ -210,18 +212,31 @@ static constexpr float CLOUD_DENS_MIN = 0.01f, CLOUD_DENS_MAX = 10000.f;
 static float sliderToCloudDensity(int t) { return CLOUD_DENS_MIN * powf(CLOUD_DENS_MAX / CLOUD_DENS_MIN, t / 100.f); }
 static int cloudDensityToSlider(float d) { return (int)lroundf(logf(std::max(CLOUD_DENS_MIN, d) / CLOUD_DENS_MIN) / logf(CLOUD_DENS_MAX / CLOUD_DENS_MIN) * 100.f); }
 
-// ---- 保存历史 ----
-static void refreshHistLabel() {
-  if (!g_histLabel) return;
-  if (g_saveHistory.empty()) { g_histLabel->setText(QString::fromUtf8("保存历史: (空)")); return; }
-  QString s = QString::fromUtf8("保存历史 (%1):\n").arg(g_saveHistory.size());
-  int show = std::min<int>(8, g_saveHistory.size());
-  for (int i = 0; i < show; i++) {
-    const auto& e = g_saveHistory[i];
-    s += QString::fromUtf8("  %1  n=%2  %3\n").arg(e.name, QString::number(e.n), e.time);
+// ---- 保存历史列表 ----
+// 列表项: 显示名 + 天体数/时间/大小; 按最近保存时间倒序 (recordSave 维护)
+static QString humanBytes(qint64 b) {
+  if (b < 1024) return QString::fromUtf8("%1 B").arg(b);
+  if (b < 1024 * 1024) return QString::fromUtf8("%1 KB").arg((b + 512) / 1024);
+  return QString::fromUtf8("%1 MB").arg(QString::number(b / (1024.0 * 1024.0), 'f', 1));
+}
+static void refreshHistList() {
+  if (!g_histList) return;
+  g_histList->clear();
+  if (g_saveHistory.empty()) {
+    auto* it = new QListWidgetItem(QString::fromUtf8("(暂无存档)"));
+    it->setFlags(Qt::NoItemFlags);
+    g_histList->addItem(it);
+    return;
   }
-  if ((int)g_saveHistory.size() > show) s += QString::fromUtf8("  … 共 %1 条").arg(g_saveHistory.size());
-  g_histLabel->setText(s);
+  for (int i = 0; i < (int)g_saveHistory.size(); i++) {
+    const auto& e = g_saveHistory[i];
+    QString txt = QString::fromUtf8("%1\n  n=%2 · %3 · %4")
+        .arg(e.name).arg(e.n).arg(e.time).arg(humanBytes(e.bytes));
+    auto* it = new QListWidgetItem(txt);
+    it->setData(Qt::UserRole, i);   // 索引到 g_saveHistory
+    it->setToolTip(QString::fromUtf8("%1\n双击打开 · 右键重命名").arg(e.path));
+    g_histList->addItem(it);
+  }
 }
 static void recordSave(const QString& path, qint64 bytes, int n) {
   SaveEntry e;
@@ -230,9 +245,17 @@ static void recordSave(const QString& path, qint64 bytes, int n) {
   e.bytes = bytes;
   e.n = n;
   e.time = QDateTime::currentDateTime().toString("HH:mm:ss");
-  g_saveHistory.insert(g_saveHistory.begin(), e);   // 最新在前
-  if (g_saveHistory.size() > 50) g_saveHistory.pop_back();
-  refreshHistLabel();
+  e.msec = QDateTime::currentMSecsSinceEpoch();
+  // 同一文件重复保存: 更新该条并保留用户重命名过的显示名, 再置顶 (避免历史堆满同名条目)
+  for (auto it = g_saveHistory.begin(); it != g_saveHistory.end(); ++it) {
+    if (it->path == path) { e.name = it->name; g_saveHistory.erase(it); break; }
+  }
+  g_saveHistory.push_back(e);
+  if (g_saveHistory.size() > 50) g_saveHistory.erase(g_saveHistory.begin());
+  // 排序: 最近保存在前
+  std::stable_sort(g_saveHistory.begin(), g_saveHistory.end(),
+      [](const SaveEntry& a, const SaveEntry& b) { return a.msec > b.msec; });
+  refreshHistList();
 }
 // 粒子密度 ρ: 0.01..100 对数映射 (ρ=1 为原版碰撞体积, 居中)
 static constexpr float RHO_MIN = 0.01f, RHO_MAX = 100.f;
@@ -1411,29 +1434,65 @@ int main(int argc, char** argv) {
   hint->setWordWrap(true);
   pv->addWidget(hint);
 
-  // 功能4: 保存历史 (左侧底部)。双击重命名最近条目。
-  g_histLabel = new QLabel(panel);
-  g_histLabel->setStyleSheet("color:#64769a; font-size:10px; border-top:1px solid #1b2a44; padding-top:6px;");
-  g_histLabel->setWordWrap(true);
-  g_histLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-  pv->addWidget(g_histLabel);
-  refreshHistLabel();
-  // 双击历史标签 → 重命名最新条目 (显示名称, 不影响实际文件)
-  struct HistDblClick : QObject {
-    bool eventFilter(QObject* obj, QEvent* ev) override {
-      if (ev->type() == QEvent::MouseButtonDblClick && !g_saveHistory.empty()) {
-        bool ok = false;
-        QString name = QInputDialog::getText(nullptr, QString::fromUtf8("重命名存档"),
-            QString::fromUtf8("显示名称:"), QLineEdit::Normal,
-            g_saveHistory[0].name, &ok);
-        if (ok && !name.isEmpty()) { g_saveHistory[0].name = name; refreshHistLabel(); }
-        return true;
-      }
-      return QObject::eventFilter(obj, ev);
+  // 功能4: 保存历史列表 (左侧底部)。按最近保存排序; 双击打开存档, 右键重命名/移除。
+  auto* histTitle = new QLabel(QString::fromUtf8("保存历史"), panel);
+  histTitle->setStyleSheet("color:#8aa0c6; font-size:11px; border-top:1px solid #1b2a44; padding-top:6px;");
+  pv->addWidget(histTitle);
+  g_histList = new QListWidget(panel);
+  g_histList->setStyleSheet(
+      "QListWidget { background:#0f1726; color:#9fb2d4; font-size:11px;"
+      "  border:1px solid #1b2a44; border-radius:4px; }"
+      "QListWidget::item { padding:3px 4px; }"
+      "QListWidget::item:selected { background:#1d3355; color:#dbe6fb; }");
+  g_histList->setMaximumHeight(150);
+  g_histList->setWordWrap(true);
+  g_histList->setContextMenuPolicy(Qt::CustomContextMenu);
+  pv->addWidget(g_histList);
+  refreshHistList();
+  // 打开一条存档 (双击 / 右键"打开"共用)
+  auto openEntry = [](int idx) {
+    if (idx < 0 || idx >= (int)g_saveHistory.size()) return;
+    const SaveEntry& e = g_saveHistory[idx];
+    FILE* fp = fopen(e.path.toUtf8().constData(), "rb");
+    if (!fp) {
+      if (g_stats) g_stats->setText(QString::fromUtf8("打开失败: 文件不存在 (%1)").arg(e.name));
+      return;
     }
+    int before = sim::count();
+    do_load(fp, e.path.toUtf8().constData());
+    fclose(fp);
+    if (g_stats)
+      g_stats->setText(sim::count() != before
+          ? QString::fromUtf8("已打开「%1」· %2 个天体").arg(e.name).arg(sim::count())
+          : QString::fromUtf8("打开失败: 格式错误"));
   };
-  g_histLabel->installEventFilter(new HistDblClick);
-  g_histLabel->setToolTip(QString::fromUtf8("双击重命名最近一条存档的显示名称"));
+  // 双击条目 → 打开 (载入) 该存档
+  QObject::connect(g_histList, &QListWidget::itemDoubleClicked,
+                   [openEntry](QListWidgetItem* it) { openEntry(it->data(Qt::UserRole).toInt()); });
+  // 右键菜单 → 打开 / 重命名 / 从列表移除
+  QObject::connect(g_histList, &QListWidget::customContextMenuRequested, [openEntry](const QPoint& pos) {
+    QListWidgetItem* it = g_histList->itemAt(pos);
+    if (!it) return;
+    int idx = it->data(Qt::UserRole).toInt();
+    if (idx < 0 || idx >= (int)g_saveHistory.size()) return;
+    QMenu menu;
+    QAction* aOpen = menu.addAction(QString::fromUtf8("打开"));
+    QAction* aRename = menu.addAction(QString::fromUtf8("重命名"));
+    menu.addSeparator();
+    QAction* aDel = menu.addAction(QString::fromUtf8("从列表移除"));
+    QAction* act = menu.exec(g_histList->viewport()->mapToGlobal(pos));
+    if (act == aOpen) {
+      openEntry(idx);
+    } else if (act == aRename) {
+      bool ok = false;
+      QString name = QInputDialog::getText(g_histList, QString::fromUtf8("重命名存档"),
+          QString::fromUtf8("显示名称:"), QLineEdit::Normal, g_saveHistory[idx].name, &ok);
+      if (ok && !name.isEmpty()) { g_saveHistory[idx].name = name; refreshHistList(); }
+    } else if (act == aDel) {
+      g_saveHistory.erase(g_saveHistory.begin() + idx);
+      refreshHistList();
+    }
+  });
 
   // 功能5: splitter 组装 (面板 | 视图), 初始宽度 g_panelWidth
   splitter->addWidget(panel);
