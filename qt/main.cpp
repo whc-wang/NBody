@@ -85,6 +85,7 @@ static bool g_loadFailed = false;         // --load-from 失败标记 (启动后
 static bool g_fromStdin = false;          // --load-from 是否来自 stdin (全局, 避免 lambda 捕获异常)
 static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
+static int g_universeN = 20000; // 宇宙预设初始粒子数 (独立滑块, 同星云对数映射)
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 // ---- 功能3: 带速度的粒子团放置 ----
@@ -578,7 +579,7 @@ void GLView::applyPreset(int which) {
   } else if (which == 4) {     // 宇宙: 均匀盘 + 哈勃膨胀 + 位移场扰动 → 引力不稳定性成纤成团
     P->eps = 0.06f; P->bound = 1500.f;
     P->zoom = 0.35f;   // 视野适配宇宙半径 3.0
-    int n = std::max(1000, std::min((int)g_nebulaMax, g_nebulaN));
+    int n = std::max(1000, std::min((int)g_nebulaMax, g_universeN));
     const float R_UNIV = 3.0f;      // 宇宙半径 (世界单位, 适配默认视野)
     const float H = 0.02f;          // 哈勃膨胀分量 (轻微径向)
     const float AMP = 0.08f;        // 位移场幅度 (初始密度扰动种子)
@@ -996,6 +997,7 @@ static void print_help() {
     "\n模拟:\n"
     "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 (默认 0)\n"
     "  --nebula N            星云预设粒子数 1e3~引擎上限 (默认 6000, 支持 1e7 写法)\n"
+    "  --universe N          宇宙预设粒子数 1e3~引擎上限 (默认 20000, 与星云独立)\n"
     "  --add N               追加 N 个盘面粒子\n"
     "  --rho F               粒子密度 (碰撞/渲染半径 r=k·∛(m/ρ))\n"
     "  --light-merge         轻粒子也参与碰撞合并\n"
@@ -1050,6 +1052,7 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--light-merge")) g_lightmerge = true;
     if (!strcmp(argv[i], "--rho") && i + 1 < argc) g_rho = (float)atof(argv[i+1]);
     if (!strcmp(argv[i], "--nebula") && i + 1 < argc) g_nebulaN = (int)lround(atof(argv[i+1]));   // 支持 1e7 科学计数法
+    if (!strcmp(argv[i], "--universe") && i + 1 < argc) g_universeN = (int)lround(atof(argv[i+1])); // 宇宙预设粒子数
     if (!strcmp(argv[i], "--no-window")) g_nowindow = true;
     if (!strcmp(argv[i], "--save") && i + 1 < argc) g_saveAt = atof(argv[i+1]);
     if (!strcmp(argv[i], "--loop-save") && i + 1 < argc) g_loopSave = atof(argv[i+1]);
@@ -1072,7 +1075,7 @@ int main(int argc, char** argv) {
   if (g_saveAt == 0.f || g_loopSave == 0.f) { fprintf(stderr, "error: --save/--loop-save 的值需 > 0\n"); return 1; }
   if (g_nebulaN < 1000) { fprintf(stderr, "error: --nebula 最小 1000\n"); return 1; }
   int capN = g_bench ? std::min<long long>(g_benchN, g_nebulaMax)
-           : g_nowindow ? std::min<long long>(std::max((long long)g_nebulaN, 65536LL), g_nebulaMax)
+           : g_nowindow ? std::min<long long>(std::max(std::max((long long)g_nebulaN, (long long)g_universeN), 65536LL), g_nebulaMax)
            : (long long)g_nebulaMax;
   if (g_bench && (long long)g_benchN > g_nebulaMax)
     fprintf(stderr, "warning: --bench %d 超过引擎上限 %lld, 已钳制\n", g_benchN, g_nebulaMax);
@@ -1304,8 +1307,28 @@ int main(int argc, char** argv) {
   QObject::connect(sNeb, &QSlider::valueChanged, [&](int v) {
     g_nebulaN = (int)lroundf(sliderToNebulaN(v));
     syncNebLabel();
-    // 正在看星云(3)或宇宙(4)时即时重建 (两者都用星云粒子数)
-    if (g_view && (g_lastPreset == 3 || g_lastPreset == 4)) g_view->applyPreset(g_lastPreset);
+    if (g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
+  });
+
+  // 宇宙预设粒子数 (独立滑块, 同对数映射; 与星云分开, 因为两者是不同模拟)
+  auto* rowUniv = new QHBoxLayout();
+  auto* labUniv = new QLabel(QString::fromUtf8("宇宙粒子数"), panel);
+  labUniv->setStyleSheet("color:#cfd8ea;");
+  auto* sUniv = new QSlider(Qt::Horizontal, panel);
+  sUniv->setRange(0, 100);
+  sUniv->setValue(nebulaNToSlider(g_universeN));
+  auto* vUniv = new QLabel(panel);
+  vUniv->setMinimumWidth(56);
+  vUniv->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  vUniv->setStyleSheet("color:#7f92b5;");
+  rowUniv->addWidget(labUniv); rowUniv->addWidget(sUniv, 1); rowUniv->addWidget(vUniv);
+  pv->addLayout(rowUniv);
+  auto syncUnivLabel = [&]() { vUniv->setText(QString::number((int)g_universeN)); };
+  syncUnivLabel();
+  QObject::connect(sUniv, &QSlider::valueChanged, [&](int v) {
+    g_universeN = (int)lroundf(sliderToNebulaN(v));
+    syncUnivLabel();
+    if (g_view && g_lastPreset == 4) g_view->applyPreset(4);   // 正在看宇宙时即时重建
   });
 
   // ---- 功能3: 带速度星云 (勾选后右键放置) ----
