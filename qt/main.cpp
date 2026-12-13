@@ -1015,7 +1015,7 @@ void GLView::applyPreset(int which) {
   if (g_boundSlider) g_boundSlider->setValue(boundToSlider(P->bound));
 }
 
-// 放置核/离子: Z 个质子 + N 个中子 (核子级, 由核力束缚) + (Z-Q) 个电子; anti=反物质
+// 放置核/离子: 基于夸克 —— 每个核子拆成 3 个夸克 (质子=uud, 中子=udd), 加 (Z-Q) 个电子
 void GLView::placeAtom(int Z, int N, int Q, bool anti) {
   if (!sim::particle_mode()) sim::set_particle_mode(true);
   int A = Z + N;
@@ -1028,16 +1028,25 @@ void GLView::placeAtom(int Z, int N, int Q, bool anti) {
   float Rn = 0.06f * cbrtf((float)A);                 // 核半径
   std::vector<float> xs, ys, zs, vxs, vys, vzs, ms;
   std::vector<int> sps, cols;
-  int pSp = anti ? 9 : 7, nSp = anti ? 10 : 8;
-  for (int i = 0; i < A; i++) {
+  int uSp = anti ? 11 : 0, dSp = anti ? 12 : 1;        // 反物质用反夸克
+  int colBase = anti ? 3 : 0;                          // 反色 3/4/5
+  for (int a = 0; a < A; a++) {
     float ux, uy, uz; rndDir(&ux, &uy, &uz);
     float rr = Rn * cbrtf((float)urand());
-    xs.push_back(camTarget[0] + rr * ux);
-    ys.push_back(camTarget[1] + rr * uy);
-    zs.push_back(camTarget[2] + rr * uz);
-    vxs.push_back(0.f); vys.push_back(0.f); vzs.push_back(0.f);
-    sps.push_back(i < Z ? pSp : nSp);
-    ms.push_back(1.0f); cols.push_back(-1);
+    float cx = camTarget[0] + rr * ux, cy = camTarget[1] + rr * uy, cz = camTarget[2] + rr * uz;
+    bool proton = (a < Z);
+    int qk[3];
+    if (proton) { qk[0] = 0; qk[1] = 0; qk[2] = 1; }    // uud
+    else        { qk[0] = 0; qk[1] = 1; qk[2] = 1; }    // udd
+    for (int q = 0; q < 3; q++) {
+      float qx, qy, qz; rndDir(&qx, &qy, &qz);
+      float dr = 0.03f + 0.02f * (float)urand();
+      xs.push_back(cx + dr * qx); ys.push_back(cy + dr * qy); zs.push_back(cz + dr * qz);
+      vxs.push_back(0.f); vys.push_back(0.f); vzs.push_back(0.f);
+      sps.push_back(qk[q] == 0 ? uSp : dSp);
+      ms.push_back(0.6f);
+      cols.push_back(colBase + q);                      // 三个夸克 R/G/B (色单态)
+    }
   }
   int ne = Z - Q; if (ne < 0) ne = 0;
   int eSp = anti ? 3 : 2;                             // 反物质: 正电子
@@ -1053,7 +1062,8 @@ void GLView::placeAtom(int Z, int N, int Q, bool anti) {
   }
   sim::add_bodies_full3(xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(),
                         ms.data(), sps.data(), cols.data(), (int)xs.size());
-  fprintf(stderr, "ATOM Z=%d N=%d Q=%d anti=%d -> nucleons=%d electrons=%d\n", Z, N, Q, (int)anti, A, ne);
+  fprintf(stderr, "ATOM(quark) Z=%d N=%d Q=%d anti=%d -> nucleons=%d quarks=%d electrons=%d\n",
+          Z, N, Q, (int)anti, A, A * 3, ne);
   fflush(stderr);
 }
 
