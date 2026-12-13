@@ -24,6 +24,7 @@
 #include <QInputDialog>
 #include <QListWidget>
 #include <QComboBox>
+#include <QSpinBox>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QDir>
@@ -116,8 +117,19 @@ static bool g_fireCluster = false;      // 粒子团模式
 static int  g_fireCount = 60;           // 团粒子数
 static int  g_fireRU = 45, g_fireRD = 30, g_fireRE = 25;  // 团内 u/d/e⁻ 比例 (%)
 static int  g_colorCounter = 0;         // 夸克色荷循环 (R/G/B)
-static const float g_spMass[7] = {0.6f, 0.6f, 0.2f, 0.2f, 0.02f, 0.02f, 0.01f};
+static const float g_spMass[11] = {0.6f, 0.6f, 0.2f, 0.2f, 0.02f, 0.02f, 0.01f, 1.0f, 1.0f, 1.0f, 1.0f};
 static const char* g_spName[6] = {"上夸克 u", "下夸克 d", "电子 e-", "正电子 e+", "光子 γ", "中微子 ν"};
+// 元素符号 Z=1..118
+static const char* g_elemSym[118] = {
+  "H","He","Li","Be","B","C","N","O","F","Ne","Na","Mg","Al","Si","P","S","Cl","Ar","K","Ca",
+  "Sc","Ti","V","Cr","Mn","Fe","Co","Ni","Cu","Zn","Ga","Ge","As","Se","Br","Kr","Rb","Sr","Y","Zr",
+  "Nb","Mo","Tc","Ru","Rh","Pd","Ag","Cd","In","Sn","Sb","Te","I","Xe","Cs","Ba","La","Ce","Pr","Nd",
+  "Pm","Sm","Eu","Gd","Tb","Dy","Ho","Er","Tm","Yb","Lu","Hf","Ta","W","Re","Os","Ir","Pt","Au","Hg",
+  "Tl","Pb","Bi","Po","At","Rn","Fr","Ra","Ac","Th","Pa","U","Np","Pu","Am","Cm","Bk","Cf","Es","Fm",
+  "Md","No","Lr","Rf","Db","Sg","Bh","Hs","Mt","Ds","Rg","Cn","Nh","Fl","Mc","Lv","Ts","Og"};
+// 核/离子放置
+static int g_nucZ = 6, g_nucN = 6, g_nucQ = 0;
+static bool g_nucAnti = false;
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 // ---- 功能3: 带速度的粒子团放置 ----
@@ -184,6 +196,10 @@ vec3 palette(int k){   // 粒子种类颜色 (硬编码, 避免数组 uniform �
   if (k == 3) return vec3(1.00, 0.90, 0.30);   // 正电子 e+ 黄
   if (k == 4) return vec3(1.00, 1.00, 1.00);   // 光子 γ   白
   if (k == 5) return vec3(0.35, 1.00, 0.45);   // 胶子 g   绿
+  if (k == 7) return vec3(1.00, 0.55, 0.15);   // 质子 p   橙
+  if (k == 8) return vec3(0.85, 0.85, 0.90);   // 中子 n   灰白
+  if (k == 9) return vec3(1.00, 0.20, 0.80);   // 反质子   品红
+  if (k == 10) return vec3(0.60, 0.60, 0.60);  // 反中子   灰
   return vec3(0.75, 0.60, 1.00);               // 中微子 ν 紫
 }
 vec3 colorOf(float m){
@@ -207,7 +223,7 @@ void main(){
   }
   gl_Position = vec4(ndc + c*r*u_quad*u_scale, 0.0, 1.0);
   v_uv = c;
-  v_kind = (a_kind < 0 || a_kind > 6) ? 0 : a_kind;
+  v_kind = (a_kind < 0 || a_kind > 10) ? 0 : a_kind;
   v_col = (u_palette != 0) ? palette(v_kind) : colorOf(a_m);   // 粒子模式按种类上色, 引力模式按质量
 })";
 // 3D 透视 billboard (粒子模式)
@@ -218,6 +234,7 @@ layout(location=2) in int a_kind;
 uniform mat4 u_viewProj;
 uniform float u_size;     // 预除尺寸 (世界半径×投影尺度)
 uniform float u_aspect;   // H/W, 抵消 NDC 非等比
+uniform float u_refW;     // 参考距离 (≈camDist): 该处尺寸不变, 近处更大/远处更小
 out vec2 v_uv; out vec3 v_col; flat out int v_kind;
 vec3 palette(int k){
   if (k == 0) return vec3(1.00, 0.30, 0.25);
@@ -226,16 +243,21 @@ vec3 palette(int k){
   if (k == 3) return vec3(1.00, 0.90, 0.30);
   if (k == 4) return vec3(1.00, 1.00, 1.00);
   if (k == 5) return vec3(0.35, 1.00, 0.45);
+  if (k == 7) return vec3(1.00, 0.55, 0.15);   // 质子
+  if (k == 8) return vec3(0.85, 0.85, 0.90);   // 中子
+  if (k == 9) return vec3(1.00, 0.20, 0.80);   // 反质子
+  if (k == 10) return vec3(0.60, 0.60, 0.60);  // 反中子
   return vec3(0.75, 0.60, 1.00);
 }
 void main(){
   vec4 clip = u_viewProj * vec4(a_pos, 1.0);
   vec2 off = vec2((gl_VertexID==1||gl_VertexID==3)?1.0:-1.0, (gl_VertexID>=2)?1.0:-1.0);
   off.x *= u_aspect;
-  clip.xy += off * u_size;   // 预除偏移 → 透视 (近大远小)
+  float w = max(clip.w, 0.2);
+  clip.xy += off * u_size * (u_refW / w);   // 透视加强: ndc ∝ 1/w² (近大远小更明显)
   gl_Position = clip;
   v_uv = off;
-  v_kind = (a_kind < 0 || a_kind > 6) ? 0 : a_kind;
+  v_kind = (a_kind < 0 || a_kind > 10) ? 0 : a_kind;
   v_col = palette(v_kind);
 })";
 // 放置平面 (半透明 xOy 平行面)
@@ -462,6 +484,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 
   StageTiming timing;
   void applyPreset(int which);
+  void placeAtom(int Z, int N, int Q, bool anti);   // 放置核/离子 (核子级)
   void resetStats() { timing = StageTiming(); }
   bool useInterop() const { return interop; }
   float effQuad = 8.f;
@@ -507,7 +530,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   float lastMX = 0.f, lastMY = 0.f;        // 轨道旋转上次鼠标
   float fireStart[3] = {0.f, 0.f, 0.f};    // 3D 发射起点 (平面上)
   float firePressX = 0.f, firePressY = 0.f; // 3D 发射按下屏幕坐标 (算速度)
-  GLint uVP3D = -1, uSize3D = -1, uAspect3D = -1, uBright3D = -1, uPlaneVP = -1, uPlaneColor = -1;
+  GLint uVP3D = -1, uSize3D = -1, uAspect3D = -1, uRefW = -1, uBright3D = -1, uPlaneVP = -1, uPlaneColor = -1;
   GLuint vboKind = 0;               // 粒子种类 (int/体), 仅粒子物理模式用
   int kindCap = 65536;              // 种类 VBO 容量 (粒子模式 N 很小, 固定即可)
   std::vector<int> kindHost;        // 主机侧种类镜像 (与 body 顺序一致)
@@ -598,6 +621,7 @@ void GLView::initializeGL() {
   uVP3D = glGetUniformLocation(body3DProg, "u_viewProj");
   uSize3D = glGetUniformLocation(body3DProg, "u_size");
   uAspect3D = glGetUniformLocation(body3DProg, "u_aspect");
+  uRefW = glGetUniformLocation(body3DProg, "u_refW");
   uBright3D = glGetUniformLocation(body3DProg, "u_bright");
   uPlaneVP = glGetUniformLocation(planeProg, "u_viewProj");
   uPlaneColor = glGetUniformLocation(planeProg, "u_color");
@@ -968,6 +992,48 @@ void GLView::applyPreset(int which) {
   if (g_boundSlider) g_boundSlider->setValue(boundToSlider(P->bound));
 }
 
+// 放置核/离子: Z 个质子 + N 个中子 (核子级, 由核力束缚) + (Z-Q) 个电子; anti=反物质
+void GLView::placeAtom(int Z, int N, int Q, bool anti) {
+  if (!sim::particle_mode()) sim::set_particle_mode(true);
+  int A = Z + N;
+  if (A <= 0) return;
+  auto rndDir = [&](float* ux, float* uy, float* uz) {
+    float ct = 2.f * (float)urand() - 1.f, st = sqrtf(std::max(0.f, 1.f - ct * ct));
+    float ph = (float)(urand() * 6.2831853);
+    *ux = st * cosf(ph); *uy = st * sinf(ph); *uz = ct;
+  };
+  float Rn = 0.06f * cbrtf((float)A);                 // 核半径
+  std::vector<float> xs, ys, zs, vxs, vys, vzs, ms;
+  std::vector<int> sps, cols;
+  int pSp = anti ? 9 : 7, nSp = anti ? 10 : 8;
+  for (int i = 0; i < A; i++) {
+    float ux, uy, uz; rndDir(&ux, &uy, &uz);
+    float rr = Rn * cbrtf((float)urand());
+    xs.push_back(camTarget[0] + rr * ux);
+    ys.push_back(camTarget[1] + rr * uy);
+    zs.push_back(camTarget[2] + rr * uz);
+    vxs.push_back(0.f); vys.push_back(0.f); vzs.push_back(0.f);
+    sps.push_back(i < Z ? pSp : nSp);
+    ms.push_back(1.0f); cols.push_back(-1);
+  }
+  int ne = Z - Q; if (ne < 0) ne = 0;
+  int eSp = anti ? 3 : 2;                             // 反物质: 正电子
+  float Re = std::max(0.7f, Rn * 2.2f);
+  for (int i = 0; i < ne; i++) {
+    float ux, uy, uz; rndDir(&ux, &uy, &uz);
+    float rr = Re * (0.85f + 0.15f * (float)urand());
+    xs.push_back(camTarget[0] + rr * ux);
+    ys.push_back(camTarget[1] + rr * uy);
+    zs.push_back(camTarget[2] + rr * uz);
+    vxs.push_back(0.f); vys.push_back(0.f); vzs.push_back(0.f);
+    sps.push_back(eSp); ms.push_back(0.2f); cols.push_back(-1);
+  }
+  sim::add_bodies_full3(xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(),
+                        ms.data(), sps.data(), cols.data(), (int)xs.size());
+  fprintf(stderr, "ATOM Z=%d N=%d Q=%d anti=%d -> nucleons=%d electrons=%d\n", Z, N, Q, (int)anti, A, ne);
+  fflush(stderr);
+}
+
 void GLView::mousePressEvent(QMouseEvent* e) {
   e->accept();
   setFocus();   // 保证键盘 (WASD/Space/Ctrl/[/]) 事件到本控件
@@ -1335,6 +1401,7 @@ void GLView::paintGL() {
     glUseProgram(body3DProg);
     glUniformMatrix4fv(uVP3D, 1, GL_FALSE, vp);
     glUniform1f(uAspect3D, (float)fh / std::max(1, fw));
+    glUniform1f(uRefW, camDist);                                // 参考距离=相机距离
     glUniform1f(uSize3D, 0.03f * (1.f / tanf(0.45f)) * 2.2f);   // 世界半径×投影尺度
     glUniform1f(uBright3D, 0.5f);
     glBindVertexArray(vaoBody);
@@ -1901,6 +1968,41 @@ int main(int argc, char** argv) {
   QObject::connect(sRU, &QSlider::valueChanged, [&](int v) { g_fireRU = v; syncFire(); });
   QObject::connect(sRD, &QSlider::valueChanged, [&](int v) { g_fireRD = v; syncFire(); });
   QObject::connect(sRE, &QSlider::valueChanged, [&](int v) { g_fireRE = v; syncFire(); });
+
+  // ---- 放置核/离子 (核子级) ----
+  auto* nucTitle = new QLabel(QString::fromUtf8("放置核/离子"), panel);
+  nucTitle->setStyleSheet("color:#8aa0c6; font-size:11px; border-top:1px solid #1b2a44; padding-top:6px;");
+  pv->addWidget(nucTitle);
+  auto* nrow1 = new QHBoxLayout();
+  auto* labZ = new QLabel(QString::fromUtf8("元素 Z"), panel);
+  auto* spZ = new QSpinBox(panel); spZ->setRange(1, 118); spZ->setValue(g_nucZ);
+  auto* labSym = new QLabel(QString::fromUtf8(g_elemSym[g_nucZ - 1]), panel);
+  labSym->setStyleSheet("color:#e8eefc; font-weight:600;");
+  nrow1->addWidget(labZ); nrow1->addWidget(spZ); nrow1->addWidget(labSym, 1);
+  pv->addLayout(nrow1);
+  auto* nrow2 = new QHBoxLayout();
+  auto* labN = new QLabel(QString::fromUtf8("中子 N"), panel);
+  auto* spN = new QSpinBox(panel); spN->setRange(0, 250); spN->setValue(g_nucN);
+  nrow2->addWidget(labN); nrow2->addWidget(spN);
+  auto* labQ = new QLabel(QString::fromUtf8("电荷 Q"), panel);
+  auto* spQ = new QSpinBox(panel); spQ->setRange(-3, g_nucZ); spQ->setValue(g_nucQ);
+  nrow2->addWidget(labQ); nrow2->addWidget(spQ);
+  pv->addLayout(nrow2);
+  auto* nrow3 = new QHBoxLayout();
+  auto* cbAnti = new QCheckBox(QString::fromUtf8("反物质"), panel); cbAnti->setChecked(g_nucAnti);
+  nrow3->addWidget(cbAnti);
+  auto* bPlace = new QPushButton(QString::fromUtf8("放置"), panel);
+  nrow3->addWidget(bPlace);
+  pv->addLayout(nrow3);
+  QObject::connect(spZ, QOverload<int>::of(&QSpinBox::valueChanged), [&](int v) {
+    g_nucZ = v; labSym->setText(QString::fromUtf8(g_elemSym[v - 1])); spQ->setRange(-3, v);
+  });
+  QObject::connect(spN, QOverload<int>::of(&QSpinBox::valueChanged), [&](int v) { g_nucN = v; });
+  QObject::connect(spQ, QOverload<int>::of(&QSpinBox::valueChanged), [&](int v) { g_nucQ = v; });
+  QObject::connect(cbAnti, &QCheckBox::toggled, [](bool on) { g_nucAnti = on; });
+  QObject::connect(bPlace, &QPushButton::clicked, [&]() {
+    if (g_view) g_view->placeAtom(g_nucZ, g_nucN, g_nucQ, g_nucAnti);
+  });
 
   // 重置粒子 (按当前参数重建初始态)
   auto* bReset = new QPushButton(QString::fromUtf8("重置粒子"), panel);

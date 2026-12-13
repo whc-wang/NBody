@@ -53,6 +53,10 @@ __device__ __forceinline__ float spQ(int s) {
     case 1: return -1.f / 3.f;  // d
     case 2: return -1.f;        // e-
     case 3: return 1.f;         // e+
+    case 7: return 1.f;         // 质子 p
+    case 8: return 0.f;         // 中子 n
+    case 9: return -1.f;        // 反质子
+    case 10: return 0.f;        // 反中子
     default: return 0.f;        // γ/g/ν 中性
   }
 }
@@ -194,6 +198,7 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
                            float rConf, float rWeak) {
   __shared__ float sx[TBLK], sy[TBLK], sz[TBLK], svx[TBLK], svy[TBLK], svz[TBLK], sq[TBLK], scol[TBLK];
   __shared__ int scolr[TBLK];   // 色荷 (R/G/B) 索引
+  __shared__ int ssp[TBLK];     // 种类 (判核子)
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   // 关键: 不能 `if (i>=n) return;` —— 最后一个 block 的部分线程退出后,
   // 其余线程的 __syncthreads() 失效、共享 tile 中这些槽位未初始化 (garbage→NaN)。
@@ -212,10 +217,11 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
       sx[threadIdx.x] = x[j]; sy[threadIdx.x] = y[j]; sz[threadIdx.x] = z[j];
       svx[threadIdx.x] = vx[j]; svy[threadIdx.x] = vy[j]; svz[threadIdx.x] = vz[j];
       sq[threadIdx.x] = spQ(sp[j]); scol[threadIdx.x] = spCol(sp[j]); scolr[threadIdx.x] = col[j];
+      ssp[threadIdx.x] = sp[j];
     } else {
       sx[threadIdx.x] = 0.f; sy[threadIdx.x] = 0.f; sz[threadIdx.x] = 0.f;
       svx[threadIdx.x] = 0.f; svy[threadIdx.x] = 0.f; svz[threadIdx.x] = 0.f;
-      sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f; scolr[threadIdx.x] = -1;
+      sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f; scolr[threadIdx.x] = -1; ssp[threadIdx.x] = -1;
     }
     __syncthreads();
     int cnt = min(TBLK, n - t0);
@@ -253,6 +259,17 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
       // 弱相互作用: 超短程 Yukawa
       if (kW != 0.f) {
         if (r < rWeak) { float f = kW * expf(-r / rWeak) * invr3; fx += dx * f; fy += dy * f; fz += dz * f; }
+      }
+      // 核力 (核子之间, 剩余强相互作用唯象): 短程吸引 + 排斥核
+      {
+        int sj = ssp[k];
+        bool ni = (si >= 7 && si <= 10), nj = (sj >= 7 && sj <= 10);
+        if (ni && nj && r < 0.12f) {
+          float fmag;
+          if (r < 0.04f) fmag = -200.f * (0.04f - r) / 0.04f;   // 排斥核 (防止塌缩)
+          else           fmag = 40.f * (0.12f - r) / 0.08f;      // 短程吸引
+          fx += fmag * dx / r; fy += fmag * dy / r; fz += fmag * dz / r;
+        }
       }
     }
     __syncthreads();
