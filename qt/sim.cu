@@ -24,8 +24,9 @@ struct DBox { float xmin, ymin, ext, rootHalf; };
 int g_maxN = 0;
 int g_n = 0;
 
-float *dPX, *dPY, *dVX, *dVY, *dMS;
-float2 *dA = nullptr;      // 交错加速度 (8B/体): BH 随机写回只需 1 个 sector, 去 unscatter
+float *dPX, *dPY, *dPZ, *dVX, *dVY, *dVZ, *dMS;
+float *dAX = nullptr, *dAY = nullptr, *dAZ = nullptr;   // test 粒子模式 3D 加速度
+float2 *dA = nullptr;      // 引力模式交错加速度 (8B/体)
 float *dPX2, *dPY2, *dVX2, *dVY2, *dMS2;  // remove_outside 双缓冲: 原地紧凑会覆盖尚未读取的槽位 → 坐标跳变
 int   *dSP = nullptr;              // 粒子种类 (粒子物理模式用; 引力模式恒 0)
 int   *dColor = nullptr;           // 夸克色荷 0/1/2 (R/G/B); 非夸克 -1
@@ -182,87 +183,88 @@ __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ 
   if (active) a[i] = make_float2(accx, accy);
 }
 
-// ---------------- 粒子物理直和 (库仑 + 洛伦兹 + 强 + 弱) ----------------
+// ---------------- 粒子物理直和 (3D: 库仑 + 洛伦兹 + 强 + 弱) ----------------
 // 小规模 O(N²) 直和, 不用任何近似。加速度 = 合力 / 质量。
-__global__ void k_particle(const float* __restrict__ x, const float* __restrict__ y,
-                           const float* __restrict__ vx, const float* __restrict__ vy,
+__global__ void k_particle(const float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ z,
+                           const float* __restrict__ vx, const float* __restrict__ vy, const float* __restrict__ vz,
                            const float* __restrict__ m, const int* __restrict__ sp,
                            const int* __restrict__ col,
-                           float2* a, int n, float eps2,
+                           float* ax, float* ay, float* az, int n, float eps2,
                            float kE, float kB, float alphaS, float sigma, float kW,
                            float rConf, float rWeak) {
-  __shared__ float sx[TBLK], sy[TBLK], svx[TBLK], svy[TBLK], sq[TBLK], scol[TBLK];
+  __shared__ float sx[TBLK], sy[TBLK], sz[TBLK], svx[TBLK], svy[TBLK], svz[TBLK], sq[TBLK], scol[TBLK];
   __shared__ int scolr[TBLK];   // 色荷 (R/G/B) 索引
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   // 关键: 不能 `if (i>=n) return;` —— 最后一个 block 的部分线程退出后,
   // 其余线程的 __syncthreads() 失效、共享 tile 中这些槽位未初始化 (garbage→NaN)。
   // 改为全部线程存活参与 barrier, 仅用 active 决定是否写回。
   const bool active = (i < n);
-  float xi = 0.f, yi = 0.f, vxi = 0.f, vyi = 0.f, mi = 1.f;
+  float xi = 0.f, yi = 0.f, zi = 0.f, vxi = 0.f, vyi = 0.f, vzi = 0.f, mi = 1.f;
   int si = 0, ci = -1; float qi = 0.f, coli = 0.f;
   if (active) {
-    xi = x[i]; yi = y[i]; vxi = vx[i]; vyi = vy[i]; mi = m[i]; si = sp[i];
+    xi = x[i]; yi = y[i]; zi = z[i]; vxi = vx[i]; vyi = vy[i]; vzi = vz[i]; mi = m[i]; si = sp[i];
     qi = spQ(si); coli = spCol(si); ci = col[i];
   }
-  float fx = 0.f, fy = 0.f;   // 累计力
+  float fx = 0.f, fy = 0.f, fz = 0.f;   // 累计力
   for (int t0 = 0; t0 < n; t0 += TBLK) {
     int j = t0 + threadIdx.x;
     if (j < n) {
-      sx[threadIdx.x] = x[j]; sy[threadIdx.x] = y[j];
-      svx[threadIdx.x] = vx[j]; svy[threadIdx.x] = vy[j];
+      sx[threadIdx.x] = x[j]; sy[threadIdx.x] = y[j]; sz[threadIdx.x] = z[j];
+      svx[threadIdx.x] = vx[j]; svy[threadIdx.x] = vy[j]; svz[threadIdx.x] = vz[j];
       sq[threadIdx.x] = spQ(sp[j]); scol[threadIdx.x] = spCol(sp[j]); scolr[threadIdx.x] = col[j];
     } else {
-      sx[threadIdx.x] = 0.f; sy[threadIdx.x] = 0.f; svx[threadIdx.x] = 0.f;
-      svy[threadIdx.x] = 0.f; sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f; scolr[threadIdx.x] = -1;
+      sx[threadIdx.x] = 0.f; sy[threadIdx.x] = 0.f; sz[threadIdx.x] = 0.f;
+      svx[threadIdx.x] = 0.f; svy[threadIdx.x] = 0.f; svz[threadIdx.x] = 0.f;
+      sq[threadIdx.x] = 0.f; scol[threadIdx.x] = 0.f; scolr[threadIdx.x] = -1;
     }
     __syncthreads();
     int cnt = min(TBLK, n - t0);
     for (int k = 0; k < cnt; k++) {
-      float dx = sx[k] - xi, dy = sy[k] - yi;
-      float d2 = dx * dx + dy * dy + eps2;
+      float dx = sx[k] - xi, dy = sy[k] - yi, dz = sz[k] - zi;
+      float d2 = dx * dx + dy * dy + dz * dz + eps2;
       float invr = rsqrtf(d2);
       float invr3 = invr * invr * invr;
+      float r = d2 * invr;   // sqrt(d2)
       float qj = sq[k];
-      // 库仑: F = -kE·qi·qj·(dx,dy)/r³ (同号排斥)
+      // 库仑 (3D)
       float qiqj = qi * qj;
-      if (qiqj != 0.f) { float w = -kE * qiqj * invr3; fx += dx * w; fy += dy * w; }
-      // 洛伦兹: 运动电荷 j 产生 Bz (Biot–Savart 2D), F = qi·(vi × B)
-      float crossv = svx[k] * dy - svy[k] * dx;
-      float Bz = kB * qj * crossv * invr3;
-      if (Bz != 0.f) { fx += qi * vyi * Bz; fy -= qi * vxi * Bz; }
-      // 强相互作用 (色单态唯象): 异色夸克 → Cornell 吸引 (可成色单态); 同色 → 排斥 (泡利/色排斥)
-      //   → 天然最多 3 个异色夸克成团 (重子): uud=质子, udd=中子
+      if (qiqj != 0.f) { float w = -kE * qiqj * invr3; fx += dx * w; fy += dy * w; fz += dz * w; }
+      // 洛伦兹 (3D): B = -kB·qj·(vj×d)/r³ ; F = qi·(vi×B)
+      if (qj != 0.f) {
+        float cx = svy[k] * dz - svz[k] * dy;
+        float cy = svz[k] * dx - svx[k] * dz;
+        float cz = svx[k] * dy - svy[k] * dx;
+        float Bx = -kB * qj * cx * invr3, By = -kB * qj * cy * invr3, Bz = -kB * qj * cz * invr3;
+        fx += qi * (vyi * Bz - vzi * By);
+        fy += qi * (vzi * Bx - vxi * Bz);
+        fz += qi * (vxi * By - vyi * Bx);
+      }
+      // 强相互作用 (色单态唯象): 异色夸克吸引; 同色排斥 → 最多 3 异色夸克成团 (重子)
       if (coli != 0.f && scol[k] != 0.f) {
-        float r = d2 * invr;   // sqrt(d2)
         if (r < rConf) {
           float fmag;
           bool sameColor = (ci == scolr[k]);
-          if (sameColor) {
-            fmag = -50.f;                                        // 同色排斥 (阻止 >3 夸克成团)
-          } else if (r > 0.07f) {
-            fmag = alphaS * invr * invr + sigma;                 // 异色吸引 (库仑项 + 弦张力)
-          } else {
-            fmag = -30.f * (0.07f - r) / 0.07f;                  // 短程排斥核
-          }
-          fx += fmag * dx / r; fy += fmag * dy / r;              // +dx 指向 j: fmag>0 吸引, fmag<0 排斥
+          if (sameColor)      fmag = -50.f;                          // 同色排斥
+          else if (r > 0.07f) fmag = alphaS * invr * invr + sigma;   // 异色吸引 (Cornell)
+          else                fmag = -30.f * (0.07f - r) / 0.07f;    // 短程排斥核
+          fx += fmag * dx / r; fy += fmag * dy / r; fz += fmag * dz / r;
         }
       }
-      // 弱相互作用: 有质量媒介子 → 超短程 Yukawa 吸引 (作用程 rWeak 极短)
+      // 弱相互作用: 超短程 Yukawa
       if (kW != 0.f) {
-        float r = d2 * invr;
-        if (r < rWeak) { float f = kW * expf(-r / rWeak) * invr3; fx += dx * f; fy += dy * f; }
+        if (r < rWeak) { float f = kW * expf(-r / rWeak) * invr3; fx += dx * f; fy += dy * f; fz += dz * f; }
       }
     }
     __syncthreads();
   }
   float invm = (mi > 1e-9f) ? 1.f / mi : 0.f;
-  if (active) a[i] = make_float2(fx * invm, fy * invm);
+  if (active) { ax[i] = fx * invm; ay[i] = fy * invm; az[i] = fz * invm; }
 }
 
 // 正负电子对湮灭: e+ + e- → 2γ。就地转成光子 (sp=4), 动量守恒: 质心速度 ± 背向发射。
 // 本内核无 __syncthreads, 可安全提前 return。每个无序对由较低下标 i 处理, claim 原子占用防重复。
-__global__ void k_annihilate(const float* __restrict__ x, const float* __restrict__ y,
-                             float* vx, float* vy, int* sp, int* claim,
+__global__ void k_annihilate(const float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ z,
+                             float* vx, float* vy, float* vz, int* sp, int* claim,
                              int n, float rAnn2, float cph) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -271,17 +273,17 @@ __global__ void k_annihilate(const float* __restrict__ x, const float* __restric
   for (int j = i + 1; j < n; j++) {
     int sj = sp[j];
     if (!((si == 2 && sj == 3) || (si == 3 && sj == 2))) continue;
-    float dx = x[j] - x[i], dy = y[j] - y[i];
-    float d2 = dx * dx + dy * dy;
+    float dx = x[j] - x[i], dy = y[j] - y[i], dz = z[j] - z[i];
+    float d2 = dx * dx + dy * dy + dz * dz;
     if (d2 > rAnn2) continue;
     if (atomicCAS(&claim[i], 0, 1) != 0) return;               // i 已被占用
     if (atomicCAS(&claim[j], 0, 1) != 0) { claim[i] = 0; return; }  // j 被占, 回滚
     float r = sqrtf(d2) + 1e-6f;
-    float nx = dx / r, ny = dy / r;
-    float vcx = 0.5f * (vx[i] + vx[j]), vcy = 0.5f * (vy[i] + vy[j]);
+    float nx = dx / r, ny = dy / r, nz = dz / r;
+    float vcx = 0.5f * (vx[i] + vx[j]), vcy = 0.5f * (vy[i] + vy[j]), vcz = 0.5f * (vz[i] + vz[j]);
     sp[i] = 4; sp[j] = 4;                                       // → 光子 γ
-    vx[i] = vcx + cph * nx; vy[i] = vcy + cph * ny;            // 背向发射 (质心系)
-    vx[j] = vcx - cph * nx; vy[j] = vcy - cph * ny;
+    vx[i] = vcx + cph * nx; vy[i] = vcy + cph * ny; vz[i] = vcz + cph * nz;
+    vx[j] = vcx - cph * nx; vy[j] = vcy - cph * ny; vz[j] = vcz - cph * nz;
     return;
   }
 }
@@ -517,12 +519,24 @@ __global__ void k_integrate(float* x, float* y, float* vx, float* vy,
   x[i] += vx[i] * dt;
   y[i] += vy[i] * dt;
 }
-
-__global__ void k_fill_render(float* dst, const float* x, const float* y, const float* m, int n) {
+__global__ void k_integrate3(float* x, float* y, float* z, float* vx, float* vy, float* vz,
+                             const float* ax, const float* ay, const float* az, int n, float dt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  float* d = dst + 3 * i;
-  d[0] = x[i]; d[1] = y[i]; d[2] = m[i];
+  vx[i] += ax[i] * dt;
+  vy[i] += ay[i] * dt;
+  vz[i] += az[i] * dt;
+  x[i] += vx[i] * dt;
+  y[i] += vy[i] * dt;
+  z[i] += vz[i] * dt;
+}
+
+__global__ void k_fill_render(float* dst, const float* x, const float* y, const float* z,
+                              const float* m, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float* d = dst + 4 * i;   // (x, y, z, m) 16 字节/体
+  d[0] = x[i]; d[1] = y[i]; d[2] = z[i]; d[3] = m[i];
 }
 
 // 只读源、只写目标缓冲 (不可原地紧凑: 线程执行顺序不定, 写前部槽位会覆盖别的线程还没读到的天体)
@@ -1275,12 +1289,16 @@ void init(int maxN) {
   }
   if (g_leafMaxHost) *g_leafMaxHost = 0;
   CK(cudaMalloc(&dPX, (size_t)maxN * 4)); CK(cudaMalloc(&dPY, (size_t)maxN * 4));
+  CK(cudaMalloc(&dPZ, (size_t)maxN * 4));
   CK(cudaMalloc(&dVX, (size_t)maxN * 4)); CK(cudaMalloc(&dVY, (size_t)maxN * 4));
+  CK(cudaMalloc(&dVZ, (size_t)maxN * 4));
   CK(cudaMalloc(&dMS, (size_t)maxN * 4));
   CK(cudaMalloc(&dPX2, (size_t)maxN * 4)); CK(cudaMalloc(&dPY2, (size_t)maxN * 4));
   CK(cudaMalloc(&dVX2, (size_t)maxN * 4)); CK(cudaMalloc(&dVY2, (size_t)maxN * 4));
   CK(cudaMalloc(&dMS2, (size_t)maxN * 4));
   CK(cudaMalloc(&dA, (size_t)maxN * 8));
+  CK(cudaMalloc(&dAX, (size_t)maxN * 4)); CK(cudaMalloc(&dAY, (size_t)maxN * 4));
+  CK(cudaMalloc(&dAZ, (size_t)maxN * 4));
   CK(cudaMalloc(&dSP, (size_t)maxN * 4));   // 粒子种类
   CK(cudaMalloc(&dColor, (size_t)maxN * 4)); // 夸克色荷
   CK(cudaMalloc(&dClaim, (size_t)maxN * 4)); // 湮灭配对占用标记
@@ -1295,6 +1313,7 @@ void shutdown() {
   if (dSP) { cudaFree(dSP); dSP = nullptr; }
   if (dColor) { cudaFree(dColor); dColor = nullptr; }
   if (dClaim) { cudaFree(dClaim); dClaim = nullptr; }
+  for (float* p : {dPZ, dVZ, dAZ}) if (p) cudaFree(p);
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
   if (g_leafMaxDev) { cudaFree(g_leafMaxDev); g_leafMaxDev = nullptr; }
   if (g_leafMaxHost) { cudaFreeHost(g_leafMaxHost); g_leafMaxHost = nullptr; }
@@ -1311,6 +1330,8 @@ int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
   CK(cudaMemcpy(dVX + g_n, vx, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dVY + g_n, vy, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS + g_n, m, room * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemset(dPZ + g_n, 0, (size_t)room * 4));   // z=0 (2D 引力模式)
+  CK(cudaMemset(dVZ + g_n, 0, (size_t)room * 4));
   CK(cudaMemset(dSP + g_n, 0, (size_t)room * 4));   // 默认种类 0 (引力模式不用种类)
   CK(cudaMemset(dColor + g_n, 0xFF, (size_t)room * 4));   // 默认色荷 -1 (非夸克)
   for (int i = 0; i < room; i++) if (m[i] >= LIGHT_MASS) g_heavyCount++;
@@ -1325,6 +1346,21 @@ int add_bodies_full(const float* x, const float* y, const float* vx, const float
   if (room > 0) {
     if (species) CK(cudaMemcpy(dSP + (g_n - room), species, (size_t)room * 4, cudaMemcpyHostToDevice));
     if (color)   CK(cudaMemcpy(dColor + (g_n - room), color, (size_t)room * 4, cudaMemcpyHostToDevice));
+  }
+  return room;
+}
+
+// 3D 版: 带 z/vz 的批量追加 (粒子物理模式)
+int add_bodies_full3(const float* x, const float* y, const float* z,
+                     const float* vx, const float* vy, const float* vz,
+                     const float* m, const int* species, const int* color, int count) {
+  int room = add_bodies(x, y, vx, vy, m, count);
+  if (room > 0) {
+    int base = g_n - room;
+    if (z)  CK(cudaMemcpy(dPZ + base, z, (size_t)room * 4, cudaMemcpyHostToDevice));
+    if (vz) CK(cudaMemcpy(dVZ + base, vz, (size_t)room * 4, cudaMemcpyHostToDevice));
+    if (species) CK(cudaMemcpy(dSP + base, species, (size_t)room * 4, cudaMemcpyHostToDevice));
+    if (color)   CK(cudaMemcpy(dColor + base, color, (size_t)room * 4, cudaMemcpyHostToDevice));
   }
   return room;
 }
@@ -1481,8 +1517,9 @@ void merge_once() { merge(); }
 
 // ---------------- 二进制存档 ----------------
 // 布局 (小端): "NBSV" | int32 版本 | int32 天数 | n × 每体记录
-//   v1: 20 字节/体 (x,y,vx,vy,m float32)
-//   v2: 24 字节/体 (x,y,vx,vy,m float32 + species int32)
+//   v1: 20 字节/体 (x,y,vx,vy,m)
+//   v2: 24 字节/体 (+species int32)
+//   v3: 32 字节/体 (x,y,z,vx,vy,vz,m float32 + species int32)  ← 3D
 // 天数由主机侧维护, 经 days_hint 传入以便存档记录
 static int g_days_hint = 0;
 static long long g_lastSaveBytes = 0;
@@ -1545,29 +1582,32 @@ int save_state(FILE* fp) {
   pp.reserved = 0;
   if (!valid_physics_params(pp)) return -1;
   char magic[4] = {'N', 'B', 'S', 'V'};
-  int ver = 2, days = g_days_hint;
+  int ver = 3, days = g_days_hint;
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
   if (g_n == 0) { g_lastSaveBytes = 12; return 0; }
   // 逐数组取回再交织, 避免设备端拼装
-  std::vector<float> xs(g_n), ys(g_n), vxs(g_n), vys(g_n), ms(g_n);
+  std::vector<float> xs(g_n), ys(g_n), zs(g_n), vxs(g_n), vys(g_n), vzs(g_n), ms(g_n);
   std::vector<int> sps(g_n);
   CK(cudaMemcpy(xs.data(), dPX, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(ys.data(), dPY, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(zs.data(), dPZ, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(vxs.data(), dVX, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(vys.data(), dVY, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vzs.data(), dVZ, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(ms.data(), dMS, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(sps.data(), dSP, (size_t)g_n * 4, cudaMemcpyDeviceToHost));
-  std::vector<char> rec((size_t)g_n * 24);
+  std::vector<char> rec((size_t)g_n * 32);
   for (int i = 0; i < g_n; i++) {
-    char* p = rec.data() + (size_t)24 * i;
+    char* p = rec.data() + (size_t)32 * i;
     float* f = reinterpret_cast<float*>(p);
-    f[0] = xs[i]; f[1] = ys[i]; f[2] = vxs[i]; f[3] = vys[i]; f[4] = ms[i];
-    *reinterpret_cast<int*>(p + 20) = sps[i];
+    f[0] = xs[i]; f[1] = ys[i]; f[2] = zs[i];
+    f[3] = vxs[i]; f[4] = vys[i]; f[5] = vzs[i]; f[6] = ms[i];
+    *reinterpret_cast<int*>(p + 28) = sps[i];
   }
-  if (fwrite(rec.data(), 1, (size_t)g_n * 24, fp) != (size_t)g_n * 24) return -1;
-  g_lastSaveBytes = 12 + (long long)g_n * 24;
+  if (fwrite(rec.data(), 1, (size_t)g_n * 32, fp) != (size_t)g_n * 32) return -1;
+  g_lastSaveBytes = 12 + (long long)g_n * 32;
   return days;
 }
 
@@ -1575,10 +1615,9 @@ int load_state(FILE* fp) {
   char magic[4];
   if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "NBSV", 4) != 0) return -1;
   int ver = 0, days = 0;
-  if (fread(&ver, 4, 1, fp) != 1 || (ver != 1 && ver != 2)) return -1;
+  if (fread(&ver, 4, 1, fp) != 1 || (ver < 1 || ver > 3)) return -1;
   if (fread(&days, 4, 1, fp) != 1) return -1;
-  const int stride = (ver == 2) ? 24 : 20;
-  // 探长度: cur 已在 12 字节头之后, end-cur 即 body 字节数
+  const int stride = (ver == 3) ? 32 : (ver == 2) ? 24 : 20;
   long cur = ftell(fp);
   fseek(fp, 0, SEEK_END);
   long end = ftell(fp);
@@ -1590,19 +1629,29 @@ int load_state(FILE* fp) {
   if (n > g_maxN) return -1;
   std::vector<char> rec((size_t)n * stride);
   if (fread(rec.data(), 1, (size_t)n * stride, fp) != (size_t)n * stride) return -1;
-  std::vector<float> xs(n), ys(n), vxs(n), vys(n), ms(n);
+  std::vector<float> xs(n), ys(n), zs(n, 0.f), vxs(n), vys(n), vzs(n, 0.f), ms(n);
   std::vector<int> sps(n, 0);
   for (int i = 0; i < n; i++) {
     const char* p = rec.data() + (size_t)stride * i;
     const float* f = reinterpret_cast<const float*>(p);
-    xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
-    if (ver == 2) sps[i] = *reinterpret_cast<const int*>(p + 20);
+    if (ver == 3) {
+      xs[i] = f[0]; ys[i] = f[1]; zs[i] = f[2];
+      vxs[i] = f[3]; vys[i] = f[4]; vzs[i] = f[5]; ms[i] = f[6];
+      sps[i] = *reinterpret_cast<const int*>(p + 28);
+    } else if (ver == 2) {
+      xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
+      sps[i] = *reinterpret_cast<const int*>(p + 20);
+    } else {  // v1
+      xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
+    }
   }
-  g_n = 0;   // 直接覆盖, 不复用 add_bodies 的追加语义
+  g_n = 0;
   CK(cudaMemcpy(dPX, xs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dPY, ys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dPZ, zs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dVX, vxs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dVZ, vzs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dSP, sps.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   // 色荷不存盘: 按夸克出现顺序循环赋 0/1/2 (合法的色单态着色), 非夸克 -1
@@ -1675,10 +1724,10 @@ void step(float dt, float g, float eps) {
   float e2 = eps * eps;
   int G = (g_n + 255) / 256;
   if (g_particleMode) {
-    // 粒子物理模式: 直和四种力; 不做合并/建树 (小规模)
+    // 粒子物理模式 (3D): 直和四种力; 不做合并/建树 (小规模)
     g_mode = 2;
     g_treeValid = false;
-    k_particle<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, dSP, dColor, dA, g_n, e2,
+    k_particle<<<G, 256>>>(dPX, dPY, dPZ, dVX, dVY, dVZ, dMS, dSP, dColor, dAX, dAY, dAZ, g_n, e2,
                            g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, g_prConf, g_prWeak);
   } else if (g_n <= DIRECT_LIMIT) {
     g_mode = 0;
@@ -1691,14 +1740,15 @@ void step(float dt, float g, float eps) {
     bh_accel(g_n, g, e2);
     g_treeValid = true;
   }
-  int G = (g_n + 255) / 256;
-  k_integrate<<<G, 256>>>(dPX, dPY, dVX, dVY, dA, g_n, dt);
   if (g_particleMode) {
+    k_integrate3<<<G, 256>>>(dPX, dPY, dPZ, dVX, dVY, dVZ, dAX, dAY, dAZ, g_n, dt);
     // 正负电子湮灭: e+ + e- (r<0.05) → 2γ
     CK(cudaMemset(dClaim, 0, (size_t)g_n * 4));
-    k_annihilate<<<G, 256>>>(dPX, dPY, dVX, dVY, dSP, dClaim, g_n, 0.0025f, 1.2f);
+    k_annihilate<<<G, 256>>>(dPX, dPY, dPZ, dVX, dVY, dVZ, dSP, dClaim, g_n, 0.0025f, 1.2f);
+  } else {
+    k_integrate<<<G, 256>>>(dPX, dPY, dVX, dVY, dA, g_n, dt);
+    merge();
   }
-  if (!g_particleMode) merge();
   CK(cudaEventRecord(evB));
   g_ev_timed = true;
 }
@@ -1835,7 +1885,7 @@ void fill_render_buffer(float* mapped, int cap) {
   int n = std::min(g_n, cap);
   if (n <= 0) return;
   int G = (n + 255) / 256;
-  k_fill_render<<<G, 256>>>(mapped, dPX, dPY, dMS, n);
+  k_fill_render<<<G, 256>>>(mapped, dPX, dPY, dPZ, dMS, n);
 }
 
 // ---------------- CUDA-GL 互操作 ----------------

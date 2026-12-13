@@ -29,6 +29,10 @@ int add_bodies_kind(const float* x, const float* y, const float* vx, const float
 // 带种类 + 色荷 (color: 夸克 0/1/2=R/G/B, 非夸克 -1); 用于自然形成色单态重子
 int add_bodies_full(const float* x, const float* y, const float* vx, const float* vy,
                     const float* m, const int* species, const int* color, int count);
+// 3D 版: 带 z/vz (粒子物理模式真 3D)
+int add_bodies_full3(const float* x, const float* y, const float* z,
+                     const float* vx, const float* vy, const float* vz,
+                     const float* m, const int* species, const int* color, int count);
 int add_body(float x, float y, float vx, float vy, float m);
 void zero_momentum();
 void remove_outside(float bound);
@@ -49,7 +53,7 @@ int max_bodies();
 int preview(float x0, float y0, float vx0, float vy0, float dt, int steps, float g);
 const float* preview_pts();
 
-// 把 (x, y, m) 交织写入 CUDA 映射到的 GL 缓冲 (每体 12 字节)
+// 把 (x, y, z, m) 交织写入 CUDA 映射到的 GL 缓冲 (每体 16 字节)
 void fill_render_buffer(float* mapped, int cap);
 
 Stats stats();

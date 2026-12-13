@@ -24,6 +24,7 @@
 #include <QInputDialog>
 #include <QListWidget>
 #include <QComboBox>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QDir>
 #include <QFile>
@@ -82,6 +83,8 @@ static int g_addN = 0;
 static bool g_prevexact = false;   // 轨迹预览走逐体精确 (对照/回退用)
 static bool g_invertwheel = false; // 反转滚轮方向 (命令行初值, UI 可切换)
 static bool g_invertpan = false;   // 反转左键平移方向 (命令行初值, UI 可切换)
+static bool g_invHoriz = false;    // 3D: 反转水平视角输入 (轨道 yaw)
+static bool g_invVert = false;     // 3D: 反转垂直视角输入 (轨道 pitch)
 static bool g_noautospeed = false; // 关闭自动限速 (默认开启)
 static bool g_lightmerge = false;  // 轻粒子 (星云) 是否参与碰撞合并 (命令行初值, UI 可切换)
 static float g_rho = 1.0f;         // 粒子密度: 碰撞半径 r=0.0032·∛(m/ρ), ρ=1 为原版
@@ -168,7 +171,7 @@ in vec2 v_uv; out vec4 o;
 void main(){ vec3 p = texture(u_prev, v_uv).rgb;
   p = max(p*u_mul - vec3(u_decay), vec3(0.0)); o = vec4(p,1.0); })";
 static const char* VS_BODY = R"(#version 330 core
-layout(location=0) in vec2 a_pos;
+layout(location=0) in vec3 a_pos;
 layout(location=1) in float a_m;
 layout(location=2) in int a_kind;
 uniform vec2 u_scale; uniform vec2 u_center; uniform float u_rmin; uniform float u_rho; uniform float u_quad; uniform int u_cull;
@@ -194,7 +197,7 @@ vec3 colorOf(float m){
 void main(){
   vec2 c = vec2((gl_VertexID==1||gl_VertexID==3)?1.0:-1.0, (gl_VertexID>=2)?1.0:-1.0);
   float r = max(0.0032*pow(a_m / u_rho, 1.0/3.0), u_rmin) * u_rscale;   // 半径 = k·∛(m/ρ); u_rscale 粒子模式放大以便可见
-  vec2 ndc = (a_pos - u_center)*u_scale;
+  vec2 ndc = (a_pos.xy - u_center)*u_scale;
   // 视口外实例整块推出裁剪区: 片元与混合开销为零
   if (u_cull != 0) {
     vec2 hs = r*u_quad*u_scale;
@@ -207,6 +210,43 @@ void main(){
   v_kind = (a_kind < 0 || a_kind > 6) ? 0 : a_kind;
   v_col = (u_palette != 0) ? palette(v_kind) : colorOf(a_m);   // 粒子模式按种类上色, 引力模式按质量
 })";
+// 3D 透视 billboard (粒子模式)
+static const char* VS_BODY3D = R"(#version 330 core
+layout(location=0) in vec3 a_pos;
+layout(location=1) in float a_m;
+layout(location=2) in int a_kind;
+uniform mat4 u_viewProj;
+uniform float u_size;     // 预除尺寸 (世界半径×投影尺度)
+uniform float u_aspect;   // H/W, 抵消 NDC 非等比
+out vec2 v_uv; out vec3 v_col; flat out int v_kind;
+vec3 palette(int k){
+  if (k == 0) return vec3(1.00, 0.30, 0.25);
+  if (k == 1) return vec3(0.30, 0.55, 1.00);
+  if (k == 2) return vec3(0.30, 1.00, 0.95);
+  if (k == 3) return vec3(1.00, 0.90, 0.30);
+  if (k == 4) return vec3(1.00, 1.00, 1.00);
+  if (k == 5) return vec3(0.35, 1.00, 0.45);
+  return vec3(0.75, 0.60, 1.00);
+}
+void main(){
+  vec4 clip = u_viewProj * vec4(a_pos, 1.0);
+  vec2 off = vec2((gl_VertexID==1||gl_VertexID==3)?1.0:-1.0, (gl_VertexID>=2)?1.0:-1.0);
+  off.x *= u_aspect;
+  clip.xy += off * u_size;   // 预除偏移 → 透视 (近大远小)
+  gl_Position = clip;
+  v_uv = off;
+  v_kind = (a_kind < 0 || a_kind > 6) ? 0 : a_kind;
+  v_col = palette(v_kind);
+})";
+// 放置平面 (半透明 xOy 平行面)
+static const char* VS_PLANE = R"(#version 330 core
+layout(location=0) in vec3 a_pos;
+uniform mat4 u_viewProj;
+void main(){ gl_Position = u_viewProj * vec4(a_pos, 1.0); })";
+static const char* FS_PLANE = R"(#version 330 core
+uniform vec4 u_color;
+out vec4 o;
+void main(){ o = u_color; })";
 static const char* FS_BODY = R"(#version 330 core
 uniform float u_bright;
 in vec2 v_uv; in vec3 v_col; out vec4 o;
@@ -245,6 +285,40 @@ uniform vec4 u_color; out vec4 o;
 void main(){ o = vec4(u_color.rgb*u_color.a, 1.0); })";
 
 
+
+/* ---------------- 3D 数学工具 (列主序 mat4) ---------------- */
+static void m4_mul(float* o, const float* a, const float* b) {  // o = a * b (列主序)
+  float t[16];
+  for (int c = 0; c < 4; c++)
+    for (int r = 0; r < 4; r++) {
+      float s = 0;
+      for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      t[c * 4 + r] = s;
+    }
+  for (int i = 0; i < 16; i++) o[i] = t[i];
+}
+static void m4_perspective(float* o, float fovy, float aspect, float zn, float zf) {
+  float f = 1.f / tanf(fovy * 0.5f);
+  for (int i = 0; i < 16; i++) o[i] = 0.f;
+  o[0] = f / aspect; o[5] = f; o[10] = (zf + zn) / (zn - zf); o[11] = -1.f;
+  o[14] = (2.f * zf * zn) / (zn - zf);
+}
+static void m4_lookAt(float* o, float ex, float ey, float ez, float cx, float cy, float cz) {
+  float fx = cx - ex, fy = cy - ey, fz = cz - ez;
+  float fl = sqrtf(fx * fx + fy * fy + fz * fz) + 1e-9f; fx /= fl; fy /= fl; fz /= fl;
+  // right = forward × worldUp(0,0,1)
+  float rx = fy * 1.f - fz * 0.f, ry = fz * 0.f - fx * 1.f, rz = fx * 0.f - fy * 0.f;
+  float rl = sqrtf(rx * rx + ry * ry + rz * rz) + 1e-9f; rx /= rl; ry /= rl; rz /= rl;
+  // up = right × forward
+  float ux = ry * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - ry * fx;
+  o[0] = rx; o[1] = ux; o[2] = -fx; o[3] = 0.f;
+  o[4] = ry; o[5] = uy; o[6] = -fy; o[7] = 0.f;
+  o[8] = rz; o[9] = uz; o[10] = -fz; o[11] = 0.f;
+  o[12] = -(rx * ex + ry * ey + rz * ez);
+  o[13] = -(ux * ex + uy * ey + uz * ez);
+  o[14] = (fx * ex + fy * ey + fz * ez);
+  o[15] = 1.f;
+}
 
 /* ---------------- 共享参数 ---------------- */
 struct Params {
@@ -400,6 +474,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   void mouseMoveEvent(QMouseEvent*) override;
   void mouseReleaseEvent(QMouseEvent*) override;
   void wheelEvent(QWheelEvent*) override;
+  void keyPressEvent(QKeyEvent*) override;
 
  private:
   GLuint compileShader(GLenum t, const char* src);
@@ -413,14 +488,26 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
                      std::vector<float>& xs, std::vector<float>& ys,
                      std::vector<float>& vxs, std::vector<float>& vys, std::vector<float>& ms, int* cnt);
   void toWorld(QPointF pos, float* wx, float* wy);
+  // 3D: 屏幕像素 → 与 z=zPlane 平面的交点 (out[3]); 相机基向量
+  void rayToPlane(float sx, float sy, float zPlane, float* out);
+  void camBasis(float* eye, float* fwd, float* right, float* up);
 
   Params* P;
   QElapsedTimer clock;
   qint64 lastNs = 0;
   // GL 对象
   GLuint fadeProg = 0, bodyProg = 0, bodyTexProg = 0, lineProg = 0;
-  GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0;
-  GLuint vboRender = 0, vboLine = 0, spriteTex = 0;
+  GLuint body3DProg = 0, planeProg = 0;    // 3D 粒子 + 放置平面
+  GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0, vaoPlane = 0;
+  GLuint vboRender = 0, vboLine = 0, spriteTex = 0, vboPlane = 0;
+  // 3D 相机
+  float camYaw = 0.6f, camPitch = 0.45f, camDist = 6.0f;
+  float camTarget[3] = {0.f, 0.f, 0.f};
+  float placeZ = 0.f;                      // 放置平面 z (平行 xOy)
+  float lastMX = 0.f, lastMY = 0.f;        // 轨道旋转上次鼠标
+  float fireStart[3] = {0.f, 0.f, 0.f};    // 3D 发射起点 (平面上)
+  float firePressX = 0.f, firePressY = 0.f; // 3D 发射按下屏幕坐标 (算速度)
+  GLint uVP3D = -1, uSize3D = -1, uAspect3D = -1, uBright3D = -1, uPlaneVP = -1, uPlaneColor = -1;
   GLuint vboKind = 0;               // 粒子种类 (int/体), 仅粒子物理模式用
   int kindCap = 65536;              // 种类 VBO 容量 (粒子模式 N 很小, 固定即可)
   std::vector<int> kindHost;        // 主机侧种类镜像 (与 body 顺序一致)
@@ -489,6 +576,8 @@ void GLView::initializeGL() {
   const char* bodyFs = g_analytic ? (g_oldglow ? FS_BODY_OLD : FS_BODY) : FS_BODY_TEX;
   fadeProg = linkProgram(VS_QUAD, FS_FADE);
   bodyProg = linkProgram(VS_BODY, bodyFs);
+  body3DProg = linkProgram(VS_BODY3D, bodyFs);   // 3D 粒子 (复用 FS_BODY: u_bright + 圆盘辉光)
+  planeProg = linkProgram(VS_PLANE, FS_PLANE);
   lineProg = linkProgram(VS_LINE, FS_LINE);
   uPrev = glGetUniformLocation(fadeProg, "u_prev");
   uMul = glGetUniformLocation(fadeProg, "u_mul");
@@ -506,6 +595,12 @@ void GLView::initializeGL() {
   uPalette = glGetUniformLocation(bodyProg, "u_palette");
   uRScale = glGetUniformLocation(bodyProg, "u_rscale");
   uBright = glGetUniformLocation(bodyProg, "u_bright");
+  uVP3D = glGetUniformLocation(body3DProg, "u_viewProj");
+  uSize3D = glGetUniformLocation(body3DProg, "u_size");
+  uAspect3D = glGetUniformLocation(body3DProg, "u_aspect");
+  uBright3D = glGetUniformLocation(body3DProg, "u_bright");
+  uPlaneVP = glGetUniformLocation(planeProg, "u_viewProj");
+  uPlaneColor = glGetUniformLocation(planeProg, "u_color");
 
   glGenVertexArrays(1, &vaoQuad);
   glGenVertexArrays(1, &vaoBody);
@@ -515,14 +610,14 @@ void GLView::initializeGL() {
   // 大粒子数下这两块是主机内存的主要消耗 (多进程并发时曾致 OOM)。
   if (!g_nowindow) {
     int cap = sim::max_bodies();
-    hostStage.resize((size_t)cap * 3);
+    hostStage.resize((size_t)cap * 4);   // (x,y,z,m)
     glBindVertexArray(vaoBody);
     glBindBuffer(GL_ARRAY_BUFFER, vboRender);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap * 12, nullptr, GL_DYNAMIC_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)cap * 16, nullptr, GL_DYNAMIC_DRAW);
     glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 12, (void*)0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 16, (void*)0);   // vec3 pos
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 12, (void*)8);
+    glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 16, (void*)12);  // float m
     glVertexAttribDivisor(0, 1);
     glVertexAttribDivisor(1, 1);
     // 粒子种类: 独立 int VBO (仅粒子物理模式用, 固定小容量; 引力模式 u_palette=0 忽略)
@@ -540,6 +635,15 @@ void GLView::initializeGL() {
   glBufferData(GL_ARRAY_BUFFER, 8192 * 2 * 4, nullptr, GL_DYNAMIC_DRAW);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, (void*)0);
+
+  // 放置平面: 4 个角 (x,y,z) 每帧更新
+  glGenVertexArrays(1, &vaoPlane);
+  glGenBuffers(1, &vboPlane);
+  glBindVertexArray(vaoPlane);
+  glBindBuffer(GL_ARRAY_BUFFER, vboPlane);
+  glBufferData(GL_ARRAY_BUFFER, 4 * 3 * 4, nullptr, GL_DYNAMIC_DRAW);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
 
   // CUDA-GL 互操作 (无窗口模式无 VBO 数据, 跳过)
   if (!g_staging && !g_nowindow) {
@@ -691,8 +795,13 @@ void GLView::applyPreset(int which) {
   std::vector<float> x, y, vx, vy, m;
   std::vector<int> sp;                  // 粒子种类 (仅 which==5 填充)
   std::vector<int> col;                 // 色荷 R/G/B=0/1/2, 非夸克 -1 (仅 which==5 填充)
+  std::vector<float> zs, vzs;           // 3D z / vz (仅 which==5 填充)
   auto push = [&](float X, float Y, float VX, float VY, float M) {
     x.push_back(X); y.push_back(Y); vx.push_back(VX); vy.push_back(VY); m.push_back(M);
+  };
+  auto push3 = [&](float X, float Y, float Z, float VX, float VY, float VZ, float M) {
+    x.push_back(X); y.push_back(Y); zs.push_back(Z);
+    vx.push_back(VX); vy.push_back(VY); vzs.push_back(VZ); m.push_back(M);
   };
   sim::clear();
   if (which == 0) {            // 双星
@@ -766,33 +875,43 @@ void GLView::applyPreset(int which) {
       float vy =  OMEGA * X0 + H * Y0 + th;
       push(X, Y, vx, vy, mm);
     }
-  } else if (which == 5) {     // 粒子物理 (test): 微观模拟 — 质子簇(u,u,d)+电子 + e+e- 对
+  } else if (which == 5) {     // 粒子物理 (test, 3D): 质子簇(u,u,d)+电子 + e+e- 对, 球状分布
     P->eps = 0.03f; P->bound = 10.f; P->zoom = 0.4f; P->timeScale = 0.3f;
     sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f);
+    camDist = 6.f; camYaw = 0.6f; camPitch = 0.45f;
+    camTarget[0] = camTarget[1] = camTarget[2] = 0.f;
     const float R = 2.0f;
     const float MU = 0.6f, MD = 0.6f, ME = 0.2f;
+    auto rndDir = [&](float* ux, float* uy, float* uz) {   // 均匀球面方向
+      float ct = 2.f * (float)urand() - 1.f, st = sqrtf(std::max(0.f, 1.f - ct * ct));
+      float ph = (float)(urand() * 6.2831853);
+      *ux = st * cosf(ph); *uy = st * sinf(ph); *uz = ct;
+    };
     int ncl = std::max(12, std::min(400, g_particleN / 5));
     for (int c = 0; c < ncl; c++) {
-      float ang = (float)(urand() * 6.2831853), rr = R * sqrtf((float)urand());
-      float cx = rr * cosf(ang), cy = rr * sinf(ang);
+      float ux, uy, uz; rndDir(&ux, &uy, &uz);
+      float rr = R * cbrtf((float)urand());
+      float cx = rr * ux, cy = rr * uy, cz = rr * uz;
       const int qk[3] = {0, 0, 1};   // 质子 = u,u,d (净电荷 +1)
       for (int q = 0; q < 3; q++) {
-        float a2 = (float)(urand() * 6.2831853) + q * 2.0944f;
+        float qx, qy, qz; rndDir(&qx, &qy, &qz);
         float dr = 0.06f + 0.02f * (float)urand();
-        push(cx + dr * cosf(a2), cy + dr * sinf(a2), 0.f, 0.f, qk[q] ? MD : MU);
+        push3(cx + dr * qx, cy + dr * qy, cz + dr * qz, 0.f, 0.f, 0.f, qk[q] ? MD : MU);
         sp.push_back(qk[q]);
         col.push_back(q);              // 三个夸克分别 R/G/B → 色单态重子
       }
-      float ea = (float)(urand() * 6.2831853), er = 0.5f + 0.2f * (float)urand();
-      push(cx + er * cosf(ea), cy + er * sinf(ea), 0.f, 0.f, ME);
-      sp.push_back(2); col.push_back(-1);   // 电子 (库仑吸引, 氢原子式)
+      float ex, ey, ez; rndDir(&ex, &ey, &ez);
+      float er = 0.5f + 0.2f * (float)urand();
+      push3(cx + er * ex, cy + er * ey, cz + er * ez, 0.f, 0.f, 0.f, ME);
+      sp.push_back(2); col.push_back(-1);   // 电子 (库仑吸引)
     }
     int npair = std::max(4, ncl / 4);
     for (int i = 0; i < npair; i++) {
-      float a = (float)(urand() * 6.2831853), r = R * sqrtf((float)urand());
-      float X = r * cosf(a), Y = r * sinf(a);
-      push(X, Y, 0.f, 0.f, ME); sp.push_back(3); col.push_back(-1);          // 正电子 e+
-      push(X + 0.4f, Y, 0.f, 0.f, ME); sp.push_back(2); col.push_back(-1);   // 电子 e- (库仑束缚对)
+      float ux, uy, uz; rndDir(&ux, &uy, &uz);
+      float rr = R * cbrtf((float)urand());
+      float X = rr * ux, Y = rr * uy, Z = rr * uz;
+      push3(X, Y, Z, 0.f, 0.f, 0.f, ME); sp.push_back(3); col.push_back(-1);            // e+
+      push3(X + 0.4f, Y, Z, 0.f, 0.f, 0.f, ME); sp.push_back(2); col.push_back(-1);     // e-
     }
   } else {                     // 星云 (粒子数由滑块决定, 1e3~1e6)
     P->eps = 0.06f; P->bound = 50.f;   // 星云仍用较小边界, 保持 BH 包围盒紧凑
@@ -834,8 +953,9 @@ void GLView::applyPreset(int which) {
       push(X, Y, -Y / e.r * v * jit, X / e.r * v * jit, e.m * kk);
     }
   }
-  if (which == 5 && (int)sp.size() == (int)x.size()) {
-    sim::add_bodies_full(x.data(), y.data(), vx.data(), vy.data(), m.data(), sp.data(), col.data(), (int)x.size());
+  if (which == 5 && (int)sp.size() == (int)x.size() && (int)zs.size() == (int)x.size()) {
+    sim::add_bodies_full3(x.data(), y.data(), zs.data(), vx.data(), vy.data(), vzs.data(),
+                          m.data(), sp.data(), col.data(), (int)x.size());
     kindHost = sp;        // 种类镜像 → 上传到 kind VBO
     kindDirty = true;
   } else {
@@ -850,6 +970,16 @@ void GLView::applyPreset(int which) {
 
 void GLView::mousePressEvent(QMouseEvent* e) {
   e->accept();
+  setFocus();   // 保证键盘 (WASD/Space/Ctrl/[/]) 事件到本控件
+  if (sim::particle_mode()) {   // 3D: 左键轨道旋转, 右键在放置平面发射
+    if (e->button() == Qt::LeftButton) {
+      dragMode = 5; lastMX = (float)e->localPos().x(); lastMY = (float)e->localPos().y();
+    } else if (e->button() == Qt::RightButton) {
+      dragMode = 1; firePressX = (float)e->localPos().x(); firePressY = (float)e->localPos().y();
+      rayToPlane(firePressX, firePressY, placeZ, fireStart);
+    }
+    return;
+  }
   float wx, wy; toWorld(e->localPos(), &wx, &wy);
   if (e->button() == Qt::LeftButton && (e->modifiers() & Qt::ShiftModifier)) {
     dragMode = 2; dcx = wx; dcy = wy; dr = 0;              // Shift+左键: 星云团
@@ -867,6 +997,16 @@ void GLView::mousePressEvent(QMouseEvent* e) {
 
 void GLView::mouseMoveEvent(QMouseEvent* e) {
   if (!dragMode) return;
+  if (sim::particle_mode()) {   // 3D 轨道旋转
+    if (dragMode == 5) {
+      float x = (float)e->localPos().x(), y = (float)e->localPos().y();
+      float sy = g_invHoriz ? -1.f : 1.f, sv = g_invVert ? -1.f : 1.f;
+      camYaw -= (x - lastMX) * 0.008f * sy;
+      camPitch = std::min(1.5f, std::max(-1.5f, camPitch + (y - lastMY) * 0.008f * sv));
+      lastMX = x; lastMY = y;
+    }
+    return;
+  }
   float wx, wy; toWorld(e->localPos(), &wx, &wy);
   if (dragMode == 1) {
     dx1 = wx; dy1 = wy;
@@ -888,6 +1028,40 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
 
 void GLView::mouseReleaseEvent(QMouseEvent* e) {
   if (!dragMode) return;
+  if (sim::particle_mode()) {   // 3D 发射
+    if (dragMode == 1) {
+      float dpx = (float)e->localPos().x() - firePressX, dpy = (float)e->localPos().y() - firePressY;
+      float eye[3], fwd[3], right[3], up[3]; camBasis(eye, fwd, right, up);
+      float kk = camDist * 0.0022f;
+      float vx = right[0] * dpx * kk - up[0] * dpy * kk;
+      float vy = right[1] * dpx * kk - up[1] * dpy * kk;
+      float vz = right[2] * dpx * kk - up[2] * dpy * kk;
+      float px = fireStart[0], py = fireStart[1], pz = fireStart[2];
+      if (g_fireCluster) {
+        int cnt = std::max(1, g_fireCount);
+        std::vector<float> xs(cnt), ys(cnt), zs(cnt), vxs(cnt), vys(cnt), vzs(cnt), ms(cnt);
+        std::vector<int> sps(cnt), cols(cnt);
+        float ru = (float)g_fireRU, rd = (float)g_fireRD, re = (float)g_fireRE;
+        float sum = ru + rd + re; if (sum <= 0.f) { ru = rd = re = 1.f; sum = 3.f; }
+        for (int i = 0; i < cnt; i++) {
+          float a = (float)(urand() * 6.2831853), rad = 0.08f * sqrtf((float)urand());
+          xs[i] = px + rad * cosf(a); ys[i] = py + rad * sinf(a); zs[i] = pz + ((float)urand() - 0.5f) * 0.05f;
+          float t = (float)urand() * sum; int k = (t < ru) ? 0 : (t < ru + rd ? 1 : 2);
+          sps[i] = k; ms[i] = g_spMass[k]; cols[i] = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+          vxs[i] = vx + 0.1f * ((float)urand() - 0.5f);
+          vys[i] = vy + 0.1f * ((float)urand() - 0.5f);
+          vzs[i] = vz + 0.1f * ((float)urand() - 0.5f);
+        }
+        sim::add_bodies_full3(xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(),
+                              ms.data(), sps.data(), cols.data(), cnt);
+      } else {
+        int k = g_fireSpecies; float m = g_spMass[k]; int c = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+        sim::add_bodies_full3(&px, &py, &pz, &vx, &vy, &vz, &m, &k, &c, 1);
+      }
+    }
+    dragMode = 0;
+    return;
+  }
   if (dragMode == 1) {
     float vx = (dx1 - dx0) * 2.f, vy = (dy1 - dy0) * 2.f;
     if (g_fireCluster) {
@@ -936,8 +1110,66 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
 void GLView::wheelEvent(QWheelEvent* e) {
   float dy = (float)e->angleDelta().y();   // Qt: 上滚为正
   if (P->invertWheel) dy = -dy;   // 可选: 反转滚轮输入方向
+  if (sim::particle_mode()) {     // 3D: 调相机距离
+    camDist = std::min(200.f, std::max(0.3f, camDist * expf(-dy * 0.0015f)));
+    return;
+  }
   float f = expf(dy * 0.0015f);   // 默认: 上滚=放大 (原 exp(-dy) 方向是反的)
   P->zoom = std::min(ZOOM_MAX, std::max(ZOOM_MIN, P->zoom * f));
+}
+
+void GLView::camBasis(float* eye, float* fwd, float* right, float* up) {
+  float cp = cosf(camPitch), sp = sinf(camPitch);
+  eye[0] = camTarget[0] + camDist * cp * sinf(camYaw);
+  eye[1] = camTarget[1] + camDist * cp * cosf(camYaw);
+  eye[2] = camTarget[2] + camDist * sp;
+  float f[3] = { camTarget[0] - eye[0], camTarget[1] - eye[1], camTarget[2] - eye[2] };
+  float fl = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]) + 1e-9f;
+  fwd[0] = f[0] / fl; fwd[1] = f[1] / fl; fwd[2] = f[2] / fl;
+  // right = fwd × worldUp(0,0,1)
+  float r[3] = { fwd[1], -fwd[0], 0.f };
+  float rl = sqrtf(r[0] * r[0] + r[1] * r[1]) + 1e-9f;
+  right[0] = r[0] / rl; right[1] = r[1] / rl; right[2] = 0.f;
+  up[0] = right[1] * fwd[2] - right[2] * fwd[1];
+  up[1] = right[2] * fwd[0] - right[0] * fwd[2];
+  up[2] = right[0] * fwd[1] - right[1] * fwd[0];
+}
+
+void GLView::rayToPlane(float sx, float sy, float zPlane, float* out) {
+  int w = std::max(1, width()), h = std::max(1, height());
+  float nx = (2.f * sx / w - 1.f);
+  float ny = (1.f - 2.f * sy / h);
+  float eye[3], fwd[3], right[3], up[3];
+  camBasis(eye, fwd, right, up);
+  float th = tanf(0.45f);   // fov 0.9/2
+  float asp = (float)w / h;
+  float dir[3];
+  for (int k = 0; k < 3; k++) dir[k] = fwd[k] + right[k] * (nx * th * asp) + up[k] * (ny * th);
+  float dl = sqrtf(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) + 1e-9f;
+  for (int k = 0; k < 3; k++) dir[k] /= dl;
+  float t = (fabsf(dir[2]) > 1e-6f) ? (zPlane - eye[2]) / dir[2] : 1000.f;
+  if (t < 0.f) t = 0.f;
+  for (int k = 0; k < 3; k++) out[k] = eye[k] + dir[k] * t;
+}
+
+void GLView::keyPressEvent(QKeyEvent* e) {
+  if (!sim::particle_mode()) { QOpenGLWidget::keyPressEvent(e); return; }
+  float step = camDist * 0.08f;
+  // 水平前向 = -(sin yaw, cos yaw); 右向 = (-cos yaw, sin yaw)
+  float fhx = -sinf(camYaw), fhy = -cosf(camYaw);
+  float rx = -cosf(camYaw), ry = sinf(camYaw);
+  switch (e->key()) {
+    case Qt::Key_W: camTarget[0] += fhx * step; camTarget[1] += fhy * step; break;
+    case Qt::Key_S: camTarget[0] -= fhx * step; camTarget[1] -= fhy * step; break;
+    case Qt::Key_A: camTarget[0] -= rx * step; camTarget[1] -= ry * step; break;
+    case Qt::Key_D: camTarget[0] += rx * step; camTarget[1] += ry * step; break;
+    case Qt::Key_Space: camTarget[2] += step; break;
+    case Qt::Key_Control: camTarget[2] -= step; break;
+    case Qt::Key_BracketLeft: placeZ += step * 0.5f; break;   // [ 平面上升
+    case Qt::Key_BracketRight: placeZ -= step * 0.5f; break;  // ] 平面下降
+    default: QOpenGLWidget::keyPressEvent(e); return;
+  }
+  e->accept();
 }
 
 void GLView::buildAimLines() {
@@ -1033,7 +1265,7 @@ void GLView::paintGL() {
   } else {
     sim::fill_render_buffer(hostStage.data(), n);
     glBindBuffer(GL_ARRAY_BUFFER, vboRender);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)n * 12, hostStage.data());
+    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)n * 16, hostStage.data());
   }
   double tPhys1 = (double)clock.nsecsElapsed();
 
@@ -1047,38 +1279,7 @@ void GLView::paintGL() {
   // 下限只防 r=0 导致点完全消失 (缩到极小时仍可见一个像素)。
   float rMin = 0.5f / pxPerWorld;
 
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
-  glViewport(0, 0, fw, fh);
-  // 1) 拖尾衰减
-  glDisable(GL_BLEND);
-  if (cAll) { sAll.pending = true; glBeginQuery(GL_TIME_ELAPSED, sAll.q); }
-  if (cFade) { sFade.pending = true; glBeginQuery(GL_TIME_ELAPSED, sFade.q); }
-  glUseProgram(fadeProg);
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, tex[1]);
-  glUniform1i(uPrev, 0);
-  glUniform1f(uMul, 1.f - P->fade);
-  glUniform1f(uDecay, 1.f / 255.f);
-  glBindVertexArray(vaoQuad);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  if (cFade) glEndQuery(GL_TIME_ELAPSED);
-  // 2) 天体 (加法混合)
-  glEnable(GL_BLEND);
-  glBlendFunc(GL_ONE, GL_ONE);
-  if (cBody) { sBody.pending = true; glBeginQuery(GL_TIME_ELAPSED, sBody.q); }
-  glUseProgram(bodyProg);
-  glUniform2f(uBodyScale, P->zoom / aspect, P->zoom);
-  glUniform2f(uBodyCenter, P->viewX, P->viewY);
-  glUniform1f(uBodyRMin, rMin);
-  glUniform1f(uBodyRho, sim::rho());
-  effQuad = g_quad_scale > 0.f ? g_quad_scale : autoQuad(n);
-  glUniform1f(uBodyQuad, effQuad);
-  glUniform1i(uBodyCull, g_cull ? 1 : 0);
-  // 粒子模式: 按种类上色 (颜色在着色器内硬编码) + 半径放大
-  glUniform1i(uPalette, sim::particle_mode() ? 1 : 0);
-  glUniform1f(uRScale, sim::particle_mode() ? 4.0f : 1.0f);   // 粒子模式半径略放大 (质量小→亚像素)
-  glUniform1f(uBright, sim::particle_mode() ? 0.42f : 1.0f);  // 粒子模式降低亮度/光晕 (叠加不饱和)
-  // 粒子种类 VBO: 粒子模式每帧同步 (湮灭会把 e+/e- 变成光子, 种类会变); 引力模式仅预设切换时
+  // 粒子种类 VBO: 粒子模式每帧同步 (湮灭会改种类); 引力模式仅预设切换时
   if (vboKind) {
     if (sim::particle_mode()) {
       int kc = std::min(n, kindCap);
@@ -1097,23 +1298,93 @@ void GLView::paintGL() {
       kindDirty = false;
     }
   }
-  if (!g_analytic) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, spriteTex); glUniform1i(uSprite, 0); }
-  glBindVertexArray(vaoBody);
-  if (n > 0) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
-  if (cBody) glEndQuery(GL_TIME_ELAPSED);
-  // 3) 瞄准线
-  buildAimLines();
-  if (lineCount > 0) {
-    if (cLine) { sLine.pending = true; glBeginQuery(GL_TIME_ELAPSED, sLine.q); }
-    glBindBuffer(GL_ARRAY_BUFFER, vboLine);
-    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)lineBuf.size() * 4, lineBuf.data());
-    glUseProgram(lineProg);
-    glUniform2f(uLineScale, P->zoom / aspect, P->zoom);
-    glUniform2f(uLineCenter, P->viewX, P->viewY);
-    glUniform4f(uLineColor, 0.55f, 0.9f, 1.0f, 0.85f);
-    glBindVertexArray(vaoLine);
-    glDrawArrays(GL_LINES, 0, lineCount);
-    if (cLine) glEndQuery(GL_TIME_ELAPSED);
+
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+  glViewport(0, 0, fw, fh);
+  if (cAll) { sAll.pending = true; glBeginQuery(GL_TIME_ELAPSED, sAll.q); }
+
+  if (sim::particle_mode()) {
+    // ===== 3D 透视渲染 =====
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    float cp = cosf(camPitch), sp = sinf(camPitch);
+    float ex = camTarget[0] + camDist * cp * sinf(camYaw);
+    float ey = camTarget[1] + camDist * cp * cosf(camYaw);
+    float ez = camTarget[2] + camDist * sp;
+    float view[16], proj[16], vp[16];
+    m4_lookAt(view, ex, ey, ez, camTarget[0], camTarget[1], camTarget[2]);
+    m4_perspective(proj, 0.9f, (float)fw / std::max(1, fh), 0.05f, 500.f);
+    m4_mul(vp, proj, view);
+    // 放置平面 (半透明, 平行 xOy, z=placeZ)
+    float half = 8.f;
+    float pc[12] = { -half, -half, placeZ,  half, -half, placeZ,
+                     -half,  half, placeZ,  half,  half, placeZ };
+    glUseProgram(planeProg);
+    glUniformMatrix4fv(uPlaneVP, 1, GL_FALSE, vp);
+    glUniform4f(uPlaneColor, 0.35f, 0.55f, 0.9f, 0.12f);
+    glBindVertexArray(vaoPlane);
+    glBindBuffer(GL_ARRAY_BUFFER, vboPlane);
+    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(pc), pc);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    // 粒子 (加法辉光, 透视 billboard)
+    glBlendFunc(GL_ONE, GL_ONE);
+    if (cBody) { sBody.pending = true; glBeginQuery(GL_TIME_ELAPSED, sBody.q); }
+    glUseProgram(body3DProg);
+    glUniformMatrix4fv(uVP3D, 1, GL_FALSE, vp);
+    glUniform1f(uAspect3D, (float)fh / std::max(1, fw));
+    glUniform1f(uSize3D, 0.03f * (1.f / tanf(0.45f)) * 2.2f);   // 世界半径×投影尺度
+    glUniform1f(uBright3D, 0.5f);
+    glBindVertexArray(vaoBody);
+    if (n > 0) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
+    if (cBody) glEndQuery(GL_TIME_ELAPSED);
+  } else {
+    // ===== 2D 正交渲染 (引力) =====
+    glDisable(GL_BLEND);
+    if (cFade) { sFade.pending = true; glBeginQuery(GL_TIME_ELAPSED, sFade.q); }
+    glUseProgram(fadeProg);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glUniform1i(uPrev, 0);
+    glUniform1f(uMul, 1.f - P->fade);
+    glUniform1f(uDecay, 1.f / 255.f);
+    glBindVertexArray(vaoQuad);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (cFade) glEndQuery(GL_TIME_ELAPSED);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    if (cBody) { sBody.pending = true; glBeginQuery(GL_TIME_ELAPSED, sBody.q); }
+    glUseProgram(bodyProg);
+    glUniform2f(uBodyScale, P->zoom / aspect, P->zoom);
+    glUniform2f(uBodyCenter, P->viewX, P->viewY);
+    glUniform1f(uBodyRMin, rMin);
+    glUniform1f(uBodyRho, sim::rho());
+    effQuad = g_quad_scale > 0.f ? g_quad_scale : autoQuad(n);
+    glUniform1f(uBodyQuad, effQuad);
+    glUniform1i(uBodyCull, g_cull ? 1 : 0);
+    glUniform1i(uPalette, 0);
+    glUniform1f(uRScale, 1.0f);
+    glUniform1f(uBright, 1.0f);
+    if (!g_analytic) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, spriteTex); glUniform1i(uSprite, 0); }
+    glBindVertexArray(vaoBody);
+    if (n > 0) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
+    if (cBody) glEndQuery(GL_TIME_ELAPSED);
+    // 瞄准线
+    buildAimLines();
+    if (lineCount > 0) {
+      if (cLine) { sLine.pending = true; glBeginQuery(GL_TIME_ELAPSED, sLine.q); }
+      glBindBuffer(GL_ARRAY_BUFFER, vboLine);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)lineBuf.size() * 4, lineBuf.data());
+      glUseProgram(lineProg);
+      glUniform2f(uLineScale, P->zoom / aspect, P->zoom);
+      glUniform2f(uLineCenter, P->viewX, P->viewY);
+      glUniform4f(uLineColor, 0.55f, 0.9f, 1.0f, 0.85f);
+      glBindVertexArray(vaoLine);
+      glDrawArrays(GL_LINES, 0, lineCount);
+      if (cLine) glEndQuery(GL_TIME_ELAPSED);
+    }
   }
   // 4) 拷贝到屏幕 (blit)
   glDisable(GL_BLEND);
@@ -1550,6 +1821,18 @@ int main(int argc, char** argv) {
   QObject::connect(cbInvPan, &QCheckBox::toggled, [&](bool on) { P.invertPan = on; });
   QObject::connect(cbAuto, &QCheckBox::toggled, [&](bool on) { P.autoSpeed = on; });
 
+  // 3D 视角输入反转
+  auto* invRow = new QHBoxLayout();
+  auto* cbInvH = new QCheckBox(QString::fromUtf8("反转水平"), panel);
+  cbInvH->setChecked(g_invHoriz);
+  invRow->addWidget(cbInvH);
+  auto* cbInvV = new QCheckBox(QString::fromUtf8("反转垂直"), panel);
+  cbInvV->setChecked(g_invVert);
+  invRow->addWidget(cbInvV);
+  pv->addLayout(invRow);
+  QObject::connect(cbInvH, &QCheckBox::toggled, [](bool on) { g_invHoriz = on; });
+  QObject::connect(cbInvV, &QCheckBox::toggled, [](bool on) { g_invVert = on; });
+
   dbg_phase("checkboxes");
 
   // (微观面板: 已移除宏观专用的粒子密度/星云/宇宙/星云团控件)
@@ -1643,7 +1926,7 @@ int main(int argc, char** argv) {
   g_stats->setStyleSheet("color:#7f92b5; border-top:1px solid #1b2a44; padding-top:8px;");
   pv->addWidget(g_stats);
   pv->addStretch(1);
-  auto* hint = new QLabel(QString::fromUtf8("滚轮=缩放 · 左键拖动=平移 · 右键拖动=发射粒子"), panel);
+  auto* hint = new QLabel(QString::fromUtf8("左键拖动=旋转视角 · WASD=平移 · 空格/Ctrl=升降 · [ ]=升降放置平面 · 右键拖动=发射"), panel);
   hint->setStyleSheet("color:#53637f; font-size:11px;");
   hint->setWordWrap(true);
   pv->addWidget(hint);
@@ -1717,6 +2000,7 @@ int main(int argc, char** argv) {
   g_view = view;
   view->setMinimumSize(400, 300);
   view->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+  view->setFocus();
   dbg_phase("view-added");
   splitter->addWidget(view);
   splitter->setStretchFactor(0, 0);
