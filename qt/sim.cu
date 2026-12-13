@@ -31,6 +31,7 @@ float *dPX2, *dPY2, *dVX2, *dVY2, *dMS2;  // remove_outside 双缓冲: 原地紧
 int   *dSP = nullptr;              // 粒子种类 (粒子物理模式用; 引力模式恒 0)
 int   *dColor = nullptr;           // 夸克色荷 0/1/2 (R/G/B); 非夸克 -1
 int   *dClaim = nullptr;           // 湮灭配对占用标记 (每步清零)
+float *d_flux = nullptr; int* d_fluxCnt = nullptr;   // 色流管线段缓冲
 float *dPB = nullptr;              // 预览轨迹
 int   g_pnc = 0;
 float *hPB = nullptr;
@@ -57,10 +58,24 @@ __device__ __forceinline__ float spQ(int s) {
     case 8: return 0.f;         // 中子 n
     case 9: return -1.f;        // 反质子
     case 10: return 0.f;        // 反中子
+    case 11: return -2.f / 3.f; // 反上夸克 ū
+    case 12: return 1.f / 3.f;  // 反下夸克 d̄
     default: return 0.f;        // γ/g/ν 中性
   }
 }
-__device__ __forceinline__ float spCol(int s) { return (s == 0 || s == 1) ? 1.f : 0.f; }  // 仅 u/d 夸克带色荷
+__device__ __forceinline__ float spCol(int s) {   // 带色荷: u/d/ū/d̄ + 胶子
+  return (s == 0 || s == 1 || s == 11 || s == 12 || s == 5) ? 1.f : 0.f;
+}
+// 色单态判定: 返回 true = 可组成色单态 (吸引)。色码 0/1/2=R/G/B, 3/4/5=反R/G/B
+__device__ __forceinline__ bool colorAttract(int ci, int cj) {
+  bool qi = (ci >= 0 && ci <= 2), qj = (cj >= 0 && cj <= 2);
+  bool ai = (ci >= 3 && ci <= 5), aj = (cj >= 3 && cj <= 5);
+  if (qi && qj) return ci != cj;          // 重子 (RGB 异色)
+  if (ai && aj) return ci != cj;          // 反重子
+  if (qi && aj) return (cj - 3) == ci;    // 介子 q q̄ (同色)
+  if (ai && qj) return (ci - 3) == cj;    // 介子 q̄ q
+  return false;
+}
 bool  g_particleMode = false;
 float g_pkE = 1.0f;        // 库仑耦合 (电磁精细结构常数对应项)
 float g_pkB = 0.15f;       // 磁场 (洛伦兹) 耦合
@@ -249,10 +264,10 @@ __global__ void k_particle(const float* __restrict__ x, const float* __restrict_
       if (coli != 0.f && scol[k] != 0.f) {
         if (r < rConf) {
           float fmag;
-          bool sameColor = (ci == scolr[k]);
-          if (sameColor)      fmag = -50.f;                          // 同色排斥
-          else if (r > 0.07f) fmag = alphaS * invr * invr + sigma;   // 异色吸引 (Cornell)
-          else                fmag = -30.f * (0.07f - r) / 0.07f;    // 短程排斥核
+          bool attract = colorAttract(ci, scolr[k]);   // 介子/重子/反重子可成单态才吸引
+          if (!attract)       fmag = -50.f;                          // 不能成单态 → 排斥
+          else if (r > 0.07f) fmag = alphaS * invr * invr + sigma;   // 吸引 (Cornell)
+          else                fmag = -30.f * (0.07f - r) / 0.07f;    // 排斥核
           fx += fmag * dx / r; fy += fmag * dy / r; fz += fmag * dz / r;
         }
       }
@@ -302,6 +317,28 @@ __global__ void k_annihilate(const float* __restrict__ x, const float* __restric
     vx[i] = vcx + cph * nx; vy[i] = vcy + cph * ny; vz[i] = vcz + cph * nz;
     vx[j] = vcx - cph * nx; vy[j] = vcy - cph * ny; vz[j] = vcz - cph * nz;
     return;
+  }
+}
+
+// 色流管: 把能成色单态且被禁闭 (r<rConf) 的夸克对连线 (3D 线段), 输出端点
+__global__ void k_flux(const float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ z,
+                       const int* __restrict__ sp, const int* __restrict__ col,
+                       int n, float rConf2, float* out, int* cnt, int cap) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  if (spCol(sp[i]) == 0.f) return;
+  int ci = col[i];
+  for (int j = i + 1; j < n; j++) {
+    if (spCol(sp[j]) == 0.f) continue;
+    float dx = x[j] - x[i], dy = y[j] - y[i], dz = z[j] - z[i];
+    float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > rConf2) continue;
+    if (!colorAttract(ci, col[j])) continue;
+    int k = atomicAdd(cnt, 1);
+    if (k >= cap) return;
+    float* o = out + 6 * k;
+    o[0] = x[i]; o[1] = y[i]; o[2] = z[i];
+    o[3] = x[j]; o[4] = y[j]; o[5] = z[j];
   }
 }
 
@@ -1330,6 +1367,8 @@ void shutdown() {
   if (dSP) { cudaFree(dSP); dSP = nullptr; }
   if (dColor) { cudaFree(dColor); dColor = nullptr; }
   if (dClaim) { cudaFree(dClaim); dClaim = nullptr; }
+  if (d_flux) { cudaFree(d_flux); d_flux = nullptr; }
+  if (d_fluxCnt) { cudaFree(d_fluxCnt); d_fluxCnt = nullptr; }
   for (float* p : {dPZ, dVZ, dAZ}) if (p) cudaFree(p);
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
   if (g_leafMaxDev) { cudaFree(g_leafMaxDev); g_leafMaxDev = nullptr; }
@@ -1708,6 +1747,22 @@ int fetch_species(int* sp, int cap) {
   if (k <= 0) return 0;
   CK(cudaMemcpy(sp, dSP, k * 4, cudaMemcpyDeviceToHost));
   return k;
+}
+
+// 生成色流管线段 (端点 x0,y0,z0,x1,y1,z1), 返回到 hostOut 的线段数
+int build_flux(float* hostOut, int capSeg) {
+  constexpr int FLUX_CAP = 65536;
+  if (!d_flux) { CK(cudaMalloc(&d_flux, (size_t)FLUX_CAP * 6 * 4)); CK(cudaMalloc(&d_fluxCnt, 4)); }
+  if (g_n == 0) return 0;
+  int cap = std::min(capSeg, FLUX_CAP);
+  CK(cudaMemset(d_fluxCnt, 0, 4));
+  int G = (g_n + 255) / 256;
+  k_flux<<<G, 256>>>(dPX, dPY, dPZ, dSP, dColor, g_n, g_prConf * g_prConf, d_flux, d_fluxCnt, cap);
+  int cnt = 0;
+  CK(cudaMemcpy(&cnt, d_fluxCnt, 4, cudaMemcpyDeviceToHost));
+  cnt = std::min(cnt, cap);
+  if (cnt > 0) CK(cudaMemcpy(hostOut, d_flux, (size_t)cnt * 6 * 4, cudaMemcpyDeviceToHost));
+  return cnt;
 }
 
 // ---------------- 粒子物理模式开关/参数 ----------------

@@ -117,8 +117,16 @@ static bool g_fireCluster = false;      // 粒子团模式
 static int  g_fireCount = 60;           // 团粒子数
 static int  g_fireRU = 45, g_fireRD = 30, g_fireRE = 25;  // 团内 u/d/e⁻ 比例 (%)
 static int  g_colorCounter = 0;         // 夸克色荷循环 (R/G/B)
-static const float g_spMass[11] = {0.6f, 0.6f, 0.2f, 0.2f, 0.02f, 0.02f, 0.01f, 1.0f, 1.0f, 1.0f, 1.0f};
-static const char* g_spName[6] = {"上夸克 u", "下夸克 d", "电子 e-", "正电子 e+", "光子 γ", "中微子 ν"};
+static const float g_spMass[13] = {0.6f, 0.6f, 0.2f, 0.2f, 0.02f, 0.02f, 0.01f, 1.0f, 1.0f, 1.0f, 1.0f, 0.6f, 0.6f};
+static const char* g_spName[8] = {"上夸克 u", "下夸克 d", "电子 e-", "正电子 e+", "光子 γ", "中微子 ν", "反上夸克 ū", "反下夸克 d̄"};
+// 发射下拉: 顺序 → 种类 id
+static const int g_fireIds[8] = {0, 1, 2, 3, 4, 5, 11, 12};
+// 夸克/反夸克色荷分配 (R/G/B=0/1/2, 反色=3/4/5); 非色荷 -1
+static int colorForSpecies(int s) {
+  if (s == 0 || s == 1)   return g_colorCounter++ % 3;
+  if (s == 11 || s == 12) return 3 + (g_colorCounter++ % 3);
+  return -1;
+}
 // 元素符号 Z=1..118
 static const char* g_elemSym[118] = {
   "H","He","Li","Be","B","C","N","O","F","Ne","Na","Mg","Al","Si","P","S","Cl","Ar","K","Ca",
@@ -200,6 +208,8 @@ vec3 palette(int k){   // 粒子种类颜色 (硬编码, 避免数组 uniform �
   if (k == 8) return vec3(0.85, 0.85, 0.90);   // 中子 n   灰白
   if (k == 9) return vec3(1.00, 0.20, 0.80);   // 反质子   品红
   if (k == 10) return vec3(0.60, 0.60, 0.60);  // 反中子   灰
+  if (k == 11) return vec3(1.00, 0.65, 0.55);  // 反上夸克 ū 浅红
+  if (k == 12) return vec3(0.55, 0.75, 1.00);  // 反下夸克 d̄ 浅蓝
   return vec3(0.75, 0.60, 1.00);               // 中微子 ν 紫
 }
 vec3 colorOf(float m){
@@ -223,7 +233,7 @@ void main(){
   }
   gl_Position = vec4(ndc + c*r*u_quad*u_scale, 0.0, 1.0);
   v_uv = c;
-  v_kind = (a_kind < 0 || a_kind > 10) ? 0 : a_kind;
+  v_kind = (a_kind < 0 || a_kind > 12) ? 0 : a_kind;
   v_col = (u_palette != 0) ? palette(v_kind) : colorOf(a_m);   // 粒子模式按种类上色, 引力模式按质量
 })";
 // 3D 透视 billboard (粒子模式)
@@ -247,6 +257,8 @@ vec3 palette(int k){
   if (k == 8) return vec3(0.85, 0.85, 0.90);   // 中子
   if (k == 9) return vec3(1.00, 0.20, 0.80);   // 反质子
   if (k == 10) return vec3(0.60, 0.60, 0.60);  // 反中子
+  if (k == 11) return vec3(1.00, 0.65, 0.55);  // 反上夸克
+  if (k == 12) return vec3(0.55, 0.75, 1.00);  // 反下夸克
   return vec3(0.75, 0.60, 1.00);
 }
 void main(){
@@ -257,7 +269,7 @@ void main(){
   clip.xy += off * u_size * (u_refW / w);   // 透视加强: ndc ∝ 1/w² (近大远小更明显)
   gl_Position = clip;
   v_uv = off;
-  v_kind = (a_kind < 0 || a_kind > 10) ? 0 : a_kind;
+  v_kind = (a_kind < 0 || a_kind > 12) ? 0 : a_kind;
   v_col = palette(v_kind);
 })";
 // 放置平面 (半透明 xOy 平行面)
@@ -521,8 +533,9 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   // GL 对象
   GLuint fadeProg = 0, bodyProg = 0, bodyTexProg = 0, lineProg = 0;
   GLuint body3DProg = 0, planeProg = 0;    // 3D 粒子 + 放置平面
-  GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0, vaoPlane = 0;
-  GLuint vboRender = 0, vboLine = 0, spriteTex = 0, vboPlane = 0;
+  GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0, vaoPlane = 0, vaoFlux = 0;
+  GLuint vboRender = 0, vboLine = 0, spriteTex = 0, vboPlane = 0, vboFlux = 0;
+  std::vector<float> fluxHost;             // 色流管线段主机缓冲
   // 3D 相机
   float camYaw = 0.6f, camPitch = 0.45f, camDist = 6.0f;
   float camTarget[3] = {0.f, 0.f, 0.f};
@@ -668,6 +681,16 @@ void GLView::initializeGL() {
   glBufferData(GL_ARRAY_BUFFER, 4 * 3 * 4, nullptr, GL_DYNAMIC_DRAW);
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+
+  // 色流管线段 (GL_LINES, 每段 2 端点 vec3)
+  glGenVertexArrays(1, &vaoFlux);
+  glGenBuffers(1, &vboFlux);
+  glBindVertexArray(vaoFlux);
+  glBindBuffer(GL_ARRAY_BUFFER, vboFlux);
+  glBufferData(GL_ARRAY_BUFFER, 65536 * 6 * 4, nullptr, GL_DYNAMIC_DRAW);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
+  fluxHost.resize(65536 * 6);
 
   // CUDA-GL 互操作 (无窗口模式无 VBO 数据, 跳过)
   if (!g_staging && !g_nowindow) {
@@ -1121,7 +1144,7 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
         sim::add_bodies_full3(xs.data(), ys.data(), zs.data(), vxs.data(), vys.data(), vzs.data(),
                               ms.data(), sps.data(), cols.data(), cnt);
       } else {
-        int k = g_fireSpecies; float m = g_spMass[k]; int c = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+        int k = g_fireSpecies; float m = g_spMass[k]; int c = colorForSpecies(k);
         sim::add_bodies_full3(&px, &py, &pz, &vx, &vy, &vz, &m, &k, &c, 1);
       }
     }
@@ -1152,7 +1175,7 @@ void GLView::mouseReleaseEvent(QMouseEvent* e) {
       // 单粒子: 选定种类
       int k = g_fireSpecies;
       float m = g_spMass[k];
-      int c = (k == 0 || k == 1) ? (g_colorCounter++ % 3) : -1;
+      int c = colorForSpecies(k);
       float px = dx0, py = dy0;
       sim::add_bodies_full(&px, &py, &vx, &vy, &m, &k, &c, 1);
     }
@@ -1407,6 +1430,17 @@ void GLView::paintGL() {
     glBindVertexArray(vaoBody);
     if (n > 0) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
     if (cBody) glEndQuery(GL_TIME_ELAPSED);
+    // 色流管: 禁闭夸克对连线
+    int fc = sim::build_flux(fluxHost.data(), 65536);
+    if (fc > 0) {
+      glUseProgram(planeProg);
+      glUniformMatrix4fv(uPlaneVP, 1, GL_FALSE, vp);
+      glUniform4f(uPlaneColor, 0.45f, 0.75f, 1.0f, 0.5f);
+      glBindVertexArray(vaoFlux);
+      glBindBuffer(GL_ARRAY_BUFFER, vboFlux);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)fc * 6 * 4, fluxHost.data());
+      glDrawArrays(GL_LINES, 0, fc * 2);
+    }
   } else {
     // ===== 2D 正交渲染 (引力) =====
     glDisable(GL_BLEND);
@@ -1939,11 +1973,11 @@ int main(int argc, char** argv) {
   auto* labFire = new QLabel(QString::fromUtf8("发射"), panel);
   labFire->setStyleSheet("color:#cfd8ea;");
   auto* combo = new QComboBox(panel);
-  for (int i = 0; i < 6; i++) combo->addItem(QString::fromUtf8(g_spName[i]));
-  combo->setCurrentIndex(g_fireSpecies);
+  for (int i = 0; i < 8; i++) combo->addItem(QString::fromUtf8(g_spName[i]), g_fireIds[i]);
+  combo->setCurrentIndex(0);
   fireRow->addWidget(labFire); fireRow->addWidget(combo, 1);
   pv->addLayout(fireRow);
-  QObject::connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), [](int idx) { g_fireSpecies = idx; });
+  QObject::connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), [combo](int idx) { g_fireSpecies = combo->itemData(idx).toInt(); });
 
   auto* cbCluster = new QCheckBox(QString::fromUtf8("发射粒子团 (右键拖动)"), panel);
   cbCluster->setChecked(g_fireCluster);

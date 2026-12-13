@@ -132,6 +132,8 @@ long long last_save_bytes();
 void merge_once();
 int fetch_all(float* x, float* y, float* vx, float* vy, float* m, int cap);
 int fetch_species(int* sp, int cap);
+// 色流管: 输出可成色单态且禁闭的夸克对连线端点 (x0,y0,z0,x1,y1,z1)*n 到 hostOut; 返回线段数
+int build_flux(float* hostOut, int capSeg);
 
 // CUDA-GL 互操作 (在 GL 上下文中调用)
 int gl_register(unsigned vbo, void** res);
