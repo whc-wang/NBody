@@ -76,7 +76,7 @@ static bool g_cull = true;
 static bool g_oldglow = false;
 static bool g_nophys = false;   // 基准时冻结物理, 只测渲染
 static const char* g_png = nullptr;   // 自截屏 (grabFramebuffer), 用于视觉验收
-static int g_preset = 0;
+static int g_preset = 5;   // test 版默认进"粒子"(微观)预设
 static int g_addN = 0;
 static bool g_prevexact = false;   // 轨迹预览走逐体精确 (对照/回退用)
 static bool g_invertwheel = false; // 反转滚轮方向 (命令行初值, UI 可切换)
@@ -100,6 +100,12 @@ static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
 static int g_universeN = 20000; // 宇宙预设初始粒子数 (独立滑块, 同星云对数映射)
 static int g_particleN = 800;   // 粒子物理预设目标粒子数 (小规模直和; 由簇数间接控制)
+// 微观粒子力强度 (可由 UI 滑块调节)
+static float g_pkE = 0.05f;      // 库仑
+static float g_pAlphaS = 0.05f;  // 强作用 Cornell 库仑项
+static float g_pSigma = 0.5f;    // 强作用弦张力
+static float g_pkB = 0.005f;     // 洛伦兹 (磁场)
+static float g_pkW = 0.0002f;    // 弱作用
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 // ---- 功能3: 带速度的粒子团放置 ----
@@ -749,8 +755,7 @@ void GLView::applyPreset(int which) {
     }
   } else if (which == 5) {     // 粒子物理 (test): 微观模拟 — 质子簇(u,u,d)+电子 + e+e- 对
     P->eps = 0.03f; P->bound = 10.f; P->zoom = 0.4f; P->timeScale = 0.3f;
-    // Cornell: alphaS(库仑项) / sigma(弦张力); 弱作用程 rWeak 极短
-    sim::set_particle_params(0.05f, 0.005f, 0.05f, 0.5f, 0.0002f, 0.25f, 0.05f);
+    sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f);
     const float R = 2.0f;
     const float MU = 0.6f, MD = 0.6f, ME = 0.2f;
     int ncl = std::max(12, std::min(400, g_particleN / 5));
@@ -1387,48 +1392,32 @@ int main(int argc, char** argv) {
   auto* pv = new QVBoxLayout(panel);
   pv->setContentsMargins(14, 14, 14, 12);
   dbg_phase("panel-layout");
-  auto* title = new QLabel(QString::fromUtf8("N 体引力沙盘"), panel);
+  auto* title = new QLabel(QString::fromUtf8("微观粒子沙盘"), panel);
   title->setStyleSheet("font-size:15px; font-weight:600; color:#e8eefc;");
   pv->addWidget(title);
-  auto* sub = new QLabel(QString::fromUtf8("Qt5 + OpenGL + CUDA"), panel);
+  auto* sub = new QLabel(QString::fromUtf8("测试版 · 电荷/洛伦兹/强/弱相互作用"), panel);
   sub->setStyleSheet("color:#64769a; font-size:10px;");
   pv->addWidget(sub);
 
+  // ---- 微观粒子: 视图/时间控制 ----
   auto* grid = new QGridLayout();
-  QLabel *massV, *gV, *tsV, *trV, *zoomV, *boundV;
+  QLabel *tsV, *trV, *zoomV;
   dbg_phase("sliders-grid");
-  auto* sMass = mkSlider(panel, 0, 100, P.massSlider, grid, 0, "质量", &massV);
-  auto* sG = mkSlider(panel, 0, 100, 50, grid, 1, "引力 G", &gV);
-  auto* sTS = mkSlider(panel, 10, 300, 100, grid, 2, "时间流速", &tsV);
-  auto* sTr = mkSlider(panel, 2, 50, 12, grid, 3, "拖尾", &trV);
-  auto* sZoom = mkSlider(panel, 0, 100, 45, grid, 4, "缩放", &zoomV);
-  auto* sBound = mkSlider(panel, 0, 100, boundToSlider(P.bound), grid, 5, "空间边界", &boundV);
+  auto* sTS = mkSlider(panel, 10, 300, 30, grid, 0, "时间流速", &tsV);   // 0.3× (粒子模式稳定步长)
+  auto* sTr = mkSlider(panel, 2, 50, 12, grid, 1, "拖尾", &trV);
+  auto* sZoom = mkSlider(panel, 0, 100, 45, grid, 2, "缩放", &zoomV);
   pv->addLayout(grid);
 
   auto syncLabels = [&]() {
-    massV->setText(QString::number(sliderToMass(P.massSlider), 'g', 2));
-    gV->setText(QString::number(P.g, 'g', 2));
     tsV->setText(QString::number(P.timeScale, 'f', 2) + QString::fromUtf8("×"));
     trV->setText(QString::number(P.fade, 'f', 2));
     zoomV->setText(QString::number(P.zoom, 'g', 3) + QString::fromUtf8("×"));
-    boundV->setText(QString::number(P.bound, 'g', 4));
   };
-  QObject::connect(sMass, &QSlider::valueChanged, [&](int v) { P.massSlider = v; syncLabels(); });
-  QObject::connect(sG, &QSlider::valueChanged, [&](int v) { P.g = sliderToG(v); syncLabels(); });
   QObject::connect(sTS, &QSlider::valueChanged, [&](int v) { P.timeScale = v / 100.f; syncLabels(); });
   QObject::connect(sTr, &QSlider::valueChanged, [&](int v) { P.fade = v / 100.f; syncLabels(); });
-  QObject::connect(sZoom, &QSlider::valueChanged, [&](int v) {
-    P.zoom = sliderToZoom(v);
-    syncLabels();
-  });
-  g_boundSlider = sBound;
-  QObject::connect(sBound, &QSlider::valueChanged, [&](int v) {
-    P.bound = sliderToBound(v);
-    syncLabels();
-  });
-  // mkSlider 的 setValue 发生在 connect 之前, 这里把状态与滑块初值对齐
+  QObject::connect(sZoom, &QSlider::valueChanged, [&](int v) { P.zoom = sliderToZoom(v); syncLabels(); });
   P.zoom = sliderToZoom(sZoom->value());
-  P.bound = sliderToBound(sBound->value());
+  P.timeScale = sTS->value() / 100.f;
   syncLabels();
 
   auto* btns = new QHBoxLayout();
@@ -1512,231 +1501,64 @@ int main(int argc, char** argv) {
   QObject::connect(cbAuto, &QCheckBox::toggled, [&](bool on) { P.autoSpeed = on; });
 
   dbg_phase("checkboxes");
-  auto* cbLight = new QCheckBox(QString::fromUtf8("轻粒子也合并"), panel);
-  cbLight->setChecked(g_lightmerge);
-  cbLight->setToolTip(QString::fromUtf8(
-      "默认只有重天体 (质量≥2) 参与碰撞合并; 打开后星云轻粒子同样按 距离<r_A+r_B 合并"));
-  pv->addWidget(cbLight);
-  sim::set_light_merge(g_lightmerge);
-  QObject::connect(cbLight, &QCheckBox::toggled, [&](bool on) {
-    g_lightmerge = on;
-    sim::set_light_merge(on);
-  });
 
-  // 粒子密度: 碰撞体积 r = 0.0032·∛(m/ρ); ρ 越大同质量半径越小 (更密实)
-  // 注意: 控件与回调必须存活到事件循环结束, 不能放在局部块里 (按引用捕获的
-  // lambda 会在块结束后访问已析构的栈变量 → 拖动滑块时段错误)
-  dbg_phase("density-slider");
-  auto* rowRho = new QHBoxLayout();
-  auto* labRho = new QLabel(QString::fromUtf8("粒子密度"), panel);
-  labRho->setStyleSheet("color:#cfd8ea;");
-  auto* sRho = new QSlider(Qt::Horizontal, panel);
-  sRho->setRange(0, 100);
-  sRho->setValue(rhoToSlider(g_rho));
-  auto* vRho = new QLabel(panel);
-  vRho->setMinimumWidth(56);
-  vRho->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vRho->setStyleSheet("color:#7f92b5;");
-  rowRho->addWidget(labRho); rowRho->addWidget(sRho, 1); rowRho->addWidget(vRho);
-  pv->addLayout(rowRho);
-  QObject::connect(sRho, &QSlider::valueChanged, [&](int v) {
-    g_rho = sliderToRho(v);
-    vRho->setText(QString::number(g_rho, 'g', 3));
-    sim::set_rho(g_rho);
-  });
-  // 初值对齐: 命令行 --rho 可能不在滑块整数刻度上, 用当前 g_rho 刷新显示
-  g_rho = sliderToRho(sRho->value());
-  vRho->setText(QString::number(g_rho, 'g', 3));
-  sim::set_rho(g_rho);
+  // (微观面板: 已移除宏观专用的粒子密度/星云/宇宙/星云团控件)
 
-  // 星云预设粒子数: 1e3~1e6 对数滑块; 改动时若当前正显示星云则即时刷新
-  auto* rowNeb = new QHBoxLayout();
-  auto* labNeb = new QLabel(QString::fromUtf8("星云粒子数"), panel);
-  labNeb->setStyleSheet("color:#cfd8ea;");
-  auto* sNeb = new QSlider(Qt::Horizontal, panel);
-  sNeb->setRange(0, 100);
-  sNeb->setValue(nebulaNToSlider(g_nebulaN));
-  auto* vNeb = new QLabel(panel);
-  vNeb->setMinimumWidth(56);
-  vNeb->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vNeb->setStyleSheet("color:#7f92b5;");
-  rowNeb->addWidget(labNeb); rowNeb->addWidget(sNeb, 1); rowNeb->addWidget(vNeb);
-  pv->addLayout(rowNeb);
-  auto syncNebLabel = [&]() { vNeb->setText(QString::number((int)g_nebulaN)); };
-  syncNebLabel();
-  QObject::connect(sNeb, &QSlider::valueChanged, [&](int v) {
-    g_nebulaN = (int)lroundf(sliderToNebulaN(v));
-    syncNebLabel();
-    if (!g_restoringParams && g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
-  });
-
-  // 宇宙预设粒子数 (独立滑块, 同对数映射; 与星云分开, 因为两者是不同模拟)
-  auto* rowUniv = new QHBoxLayout();
-  auto* labUniv = new QLabel(QString::fromUtf8("宇宙粒子数"), panel);
-  labUniv->setStyleSheet("color:#cfd8ea;");
-  auto* sUniv = new QSlider(Qt::Horizontal, panel);
-  sUniv->setRange(0, 100);
-  sUniv->setValue(nebulaNToSlider(g_universeN));
-  auto* vUniv = new QLabel(panel);
-  vUniv->setMinimumWidth(56);
-  vUniv->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vUniv->setStyleSheet("color:#7f92b5;");
-  rowUniv->addWidget(labUniv); rowUniv->addWidget(sUniv, 1); rowUniv->addWidget(vUniv);
-  pv->addLayout(rowUniv);
-  auto syncUnivLabel = [&]() { vUniv->setText(QString::number((int)g_universeN)); };
-  syncUnivLabel();
-  QObject::connect(sUniv, &QSlider::valueChanged, [&](int v) {
-    g_universeN = (int)lroundf(sliderToNebulaN(v));
-    syncUnivLabel();
-    if (!g_restoringParams && g_view && g_lastPreset == 4) g_view->applyPreset(4);   // 正在看宇宙时即时重建
-  });
-
-  // 粒子物理预设粒子数 (小规模直和 100~3000; 实际由质子簇数间接决定)
-  auto* rowPart = new QHBoxLayout();
-  auto* labPart = new QLabel(QString::fromUtf8("粒子数"), panel);
-  labPart->setStyleSheet("color:#cfd8ea;");
-  auto* sPart = new QSlider(Qt::Horizontal, panel);
-  sPart->setRange(0, 100);
-  sPart->setValue(particleNToSlider(g_particleN));
-  auto* vPart = new QLabel(panel);
-  vPart->setMinimumWidth(56);
-  vPart->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vPart->setStyleSheet("color:#7f92b5;");
-  rowPart->addWidget(labPart); rowPart->addWidget(sPart, 1); rowPart->addWidget(vPart);
-  pv->addLayout(rowPart);
-  auto syncPartLabel = [&]() { vPart->setText(QString::number((int)g_particleN)); };
-  syncPartLabel();
-  QObject::connect(sPart, &QSlider::valueChanged, [&](int v) {
-    g_particleN = (int)lroundf(sliderToParticleN(v));
-    syncPartLabel();
-    if (g_view && g_lastPreset == 5) g_view->applyPreset(5);   // 正在看粒子时即时重建
-  });
-
-  // ---- 功能3: 带速度星云 (勾选后右键放置) ----
-  dbg_phase("velcloud");
-  auto* rowVm = new QHBoxLayout();
-  auto* cbVmMulti = new QCheckBox(QString::fromUtf8("星云模式"), panel);
-  cbVmMulti->setChecked(g_cloudMulti);
-  cbVmMulti->setToolTip(QString::fromUtf8("勾选后右键放置带速度的星云:\n  按下=定星云中心, 拖动=整体平移速度 (箭头), 松开放置\n  单星云: 全部粒子撒在密度半径内\n  多星云: 分成小群散布\n  内部保留预设旋转; 未勾选时右键 = 发射单粒子"));
-  rowVm->addWidget(cbVmMulti);
-  auto* labVmCnt = new QLabel(QString::fromUtf8("数量"), panel);
-  rowVm->addWidget(labVmCnt);
-  auto* sVmCnt = new QSlider(Qt::Horizontal, panel);
-  sVmCnt->setRange(0, 100);
-  sVmCnt->setValue(cloudCountToSlider(g_cloudCount));
-  auto* vVmCnt = new QLabel(panel);
-  vVmCnt->setMinimumWidth(48);
-  vVmCnt->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vVmCnt->setStyleSheet("color:#7f92b5;");
-  rowVm->addWidget(sVmCnt, 1); rowVm->addWidget(vVmCnt);
-  pv->addLayout(rowVm);
-  auto syncVmCnt = [&]() { vVmCnt->setText(QString::number((int)g_cloudCount)); };
-  syncVmCnt();
-  QObject::connect(cbVmMulti, &QCheckBox::toggled, [&](bool on) { g_cloudMulti = on; });
-  QObject::connect(sVmCnt, &QSlider::valueChanged, [&](int v) { g_cloudCount = (int)lroundf(sliderToCloudCount(v)); syncVmCnt(); });
-
-  auto* rowVm2 = new QHBoxLayout();
-  auto* labVmM = new QLabel(QString::fromUtf8("单粒子质量"), panel);
-  rowVm2->addWidget(labVmM);
-  auto* sVmM = new QSlider(Qt::Horizontal, panel);
-  sVmM->setRange(0, 100);
-  sVmM->setValue(cloudMassToSlider(g_cloudMass));
-  auto* vVmM = new QLabel(panel);
-  vVmM->setMinimumWidth(48);
-  vVmM->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vVmM->setStyleSheet("color:#7f92b5;");
-  rowVm2->addWidget(sVmM, 1); rowVm2->addWidget(vVmM);
-  pv->addLayout(rowVm2);
-  auto syncVmM = [&]() { vVmM->setText(QString::number(g_cloudMass, 'g', 3)); };
-  syncVmM();
-  QObject::connect(sVmM, &QSlider::valueChanged, [&](int v) { g_cloudMass = sliderToCloudMass(v); syncVmM(); });
-
-  // 星云密度滑块 (对数 0.1~100; ρ=1 时半径=基准 0.3, 密度大→半径小→更密)
-  auto* rowVm3 = new QHBoxLayout();
-  auto* labVmR = new QLabel(QString::fromUtf8("星云密度"), panel);
-  rowVm3->addWidget(labVmR);
-  auto* sVmR = new QSlider(Qt::Horizontal, panel);
-  sVmR->setRange(0, 100);
-  sVmR->setValue(cloudDensityToSlider(g_cloudDensity));
-  auto* vVmR = new QLabel(panel);
-  vVmR->setMinimumWidth(48);
-  vVmR->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-  vVmR->setStyleSheet("color:#7f92b5;");
-  rowVm3->addWidget(sVmR, 1); rowVm3->addWidget(vVmR);
-  pv->addLayout(rowVm3);
-  auto syncVmR = [&]() { vVmR->setText(QString::number(g_cloudDensity, 'g', 3)); };
-  syncVmR();
-  QObject::connect(sVmR, &QSlider::valueChanged, [&](int v) { g_cloudDensity = sliderToCloudDensity(v); syncVmR(); });
-
-  // 读档恢复选中的物理参数: 同步 globals/P/sim 与各控件 (v4 存档; v1 旧档不触发)
-  g_applyLoadedParams = [&](const sim::PhysicsParams& sp) {
-    g_restoringParams = true;
-    const int preset = (sp.preset >= 0 && sp.preset <= 4) ? sp.preset : -1;
-    g_preset = preset;
-    // 预设粒子数滑块 (受 guard 保护, 不触发 applyPreset 覆盖刚载入的粒子)
-    sNeb->setValue(std::clamp(nebulaNToSlider((float)std::max(1000, sp.nebulaN)), 0, 100));
-    sUniv->setValue(std::clamp(nebulaNToSlider((float)std::max(1000, sp.universeN)), 0, 100));
-    // 基础物理参数滑块
-    sMass->setValue(std::clamp(sp.massSlider, 0, 100));
-    sG->setValue(std::clamp(gToSlider(sp.gravity), 0, 100));
-    sTS->setValue(std::clamp((int)lroundf(sp.timeScale * 100.f), 10, 300));
-    sBound->setValue(std::clamp(boundToSlider(sp.bound), 0, 100));
-    sRho->setValue(std::clamp(rhoToSlider(sp.rho), 0, 100));
-    // 复选开关 + 云团/发射参数滑块
-    cbAuto->setChecked((sp.flags & sim::PHYS_FLAG_AUTOSPEED) != 0);
-    cbLight->setChecked((sp.flags & sim::PHYS_FLAG_LIGHTMERGE) != 0);
-    cbVmMulti->setChecked((sp.flags & sim::PHYS_FLAG_CLOUDMULTI) != 0);
-    sVmCnt->setValue(std::clamp(cloudCountToSlider((float)std::max(10, sp.cloudCount)), 0, 100));
-    sVmM->setValue(std::clamp(cloudMassToSlider(std::max(0.1f, sp.cloudMass)), 0, 100));
-    sVmR->setValue(std::clamp(cloudDensityToSlider(std::max(0.01f, sp.cloudDensity)), 0, 100));
-    // 以存档精确值覆盖滑块量化/回调产生的近似值
-    P.g = sp.gravity;
-    P.eps = sp.softening;
-    P.timeScale = sp.timeScale;
-    P.bound = sp.bound;
-    P.massSlider = sp.massSlider;
-    P.autoSpeed = (sp.flags & sim::PHYS_FLAG_AUTOSPEED) != 0;
-    g_rho = sp.rho;
-    sim::set_rho(g_rho);
-    vRho->setText(QString::number(g_rho, 'g', 3));
-    g_lightmerge = (sp.flags & sim::PHYS_FLAG_LIGHTMERGE) != 0;
-    sim::set_light_merge(g_lightmerge);
-    g_cloudMulti = (sp.flags & sim::PHYS_FLAG_CLOUDMULTI) != 0;
-    g_cloudCount = sp.cloudCount;
-    g_cloudMass = sp.cloudMass;
-    g_cloudDensity = sp.cloudDensity;
-    g_nebulaN = sp.nebulaN;
-    g_universeN = sp.universeN;
-    g_preset = preset;
-    g_lastPreset = preset;
-    syncNebLabel();
-    syncUnivLabel();
-    syncVmCnt();
-    syncVmM();
-    syncVmR();
-    syncLabels();
-    g_restoringParams = false;
+  // ---- 微观粒子: 粒子数 + 力强度 (可调) ----
+  dbg_phase("micro-controls");
+  auto* pgrid = new QGridLayout();
+  QLabel *partV, *kEV, *asV, *sgV, *bV, *wV;
+  auto* sPart = mkSlider(panel, 0, 100, particleNToSlider(g_particleN), pgrid, 0, "粒子数", &partV);
+  auto* sKE = mkSlider(panel, 0, 100, (int)lroundf(g_pkE / 0.5f * 100.f), pgrid, 1, "库仑", &kEV);
+  auto* sAS = mkSlider(panel, 0, 100, (int)lroundf(g_pAlphaS / 0.5f * 100.f), pgrid, 2, "强作用", &asV);
+  auto* sSG = mkSlider(panel, 0, 100, (int)lroundf(g_pSigma / 5.f * 100.f), pgrid, 3, "弦张力", &sgV);
+  auto* sBK = mkSlider(panel, 0, 100, (int)lroundf(g_pkB / 0.05f * 100.f), pgrid, 4, "洛伦兹", &bV);
+  auto* sWK = mkSlider(panel, 0, 100, (int)lroundf(g_pkW / 0.01f * 100.f), pgrid, 5, "弱作用", &wV);
+  pv->addLayout(pgrid);
+  auto syncMicro = [&]() {
+    partV->setText(QString::number((int)g_particleN));
+    kEV->setText(QString::number(g_pkE, 'g', 2));
+    asV->setText(QString::number(g_pAlphaS, 'g', 2));
+    sgV->setText(QString::number(g_pSigma, 'g', 2));
+    bV->setText(QString::number(g_pkB, 'g', 2));
+    wV->setText(QString::number(g_pkW, 'g', 2));
   };
+  syncMicro();
+  QObject::connect(sPart, &QSlider::valueChanged, [&](int v) {
+    g_particleN = (int)lroundf(sliderToParticleN(v)); syncMicro();
+    if (g_view && g_lastPreset == 5) g_view->applyPreset(5);
+  });
+  QObject::connect(sKE, &QSlider::valueChanged, [&](int v) { g_pkE = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
+  QObject::connect(sAS, &QSlider::valueChanged, [&](int v) { g_pAlphaS = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
+  QObject::connect(sSG, &QSlider::valueChanged, [&](int v) { g_pSigma = v / 100.f * 5.f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
+  QObject::connect(sBK, &QSlider::valueChanged, [&](int v) { g_pkB = v / 100.f * 0.05f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
+  QObject::connect(sWK, &QSlider::valueChanged, [&](int v) { g_pkW = v / 100.f * 0.01f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.25f, 0.05f); });
 
-  dbg_phase("presets");
-  auto* presets = new QGridLayout();   // 2×3 网格: 6 个预设按钮在窄面板里不挤
-  const char* names[6] = {"双星", "八字三体", "星团", "星云", "宇宙", "粒子"};
-  for (int i = 0; i < 6; i++) {
-    auto* b = new QPushButton(QString::fromUtf8(names[i]), panel);
-    presets->addWidget(b, i / 3, i % 3);
-    QObject::connect(b, &QPushButton::clicked, [&, i]() {
-      if (g_view) g_view->applyPreset(i);
-      syncLabels();
-    });
-  }
-  pv->addLayout(presets);
+  // 重置粒子 (按当前参数重建初始态)
+  auto* bReset = new QPushButton(QString::fromUtf8("重置粒子"), panel);
+  pv->addWidget(bReset);
+  QObject::connect(bReset, &QPushButton::clicked, [&]() { if (g_view) g_view->applyPreset(5); syncLabels(); });
+
+  // 图例: 7 种粒子颜色
+  auto* legend = new QLabel(panel);
+  legend->setTextFormat(Qt::RichText);
+  legend->setText(QString::fromUtf8(
+      "<span style='color:#ff4d40'>●上夸克 u</span> <span style='color:#4d8cff'>●下夸克 d</span> "
+      "<span style='color:#4dfff2'>●电子 e⁻</span> <span style='color:#ffe64d'>●正电子 e⁺</span><br>"
+      "<span style='color:#ffffff'>●光子 γ</span> <span style='color:#59ff73'>●胶子 g</span> "
+      "<span style='color:#bf99ff'>●中微子 ν</span>"));
+  legend->setStyleSheet("font-size:11px; border-top:1px solid #1b2a44; padding-top:6px; color:#9fb2d4;");
+  legend->setWordWrap(true);
+  pv->addWidget(legend);
+
+  // (微观面板: 已移除宏观的星云团/预设控件)
 
   dbg_phase("stats-label");
   g_stats = new QLabel(panel);
   g_stats->setStyleSheet("color:#7f92b5; border-top:1px solid #1b2a44; padding-top:8px;");
   pv->addWidget(g_stats);
   pv->addStretch(1);
-  auto* hint = new QLabel(QString::fromUtf8("左键拖动=移动视野 · 右键拖动=发射/粒子团(勾选后) · Shift+左键=撒星云 · 滚轮=缩放"), panel);
+  auto* hint = new QLabel(QString::fromUtf8("滚轮=缩放 · 左键拖动=平移 · 右键拖动=发射粒子"), panel);
   hint->setStyleSheet("color:#53637f; font-size:11px;");
   hint->setWordWrap(true);
   pv->addWidget(hint);
