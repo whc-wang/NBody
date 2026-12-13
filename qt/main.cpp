@@ -192,9 +192,9 @@ struct Params {
 };
 
 static float sliderToMass(int t) { return 2.f * powf(10.f, (t / 100.f) * log10f(1000.f)); }
-// 空间边界: 10..1000 对数映射
-static float sliderToBound(int t) { return 10.f * powf(100.f, t / 100.f); }
-static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) / 10.f) / logf(100.f) * 100.f); }
+// 空间边界: 10..100000 对数映射 (跨 4 个数量级, 宇宙预设需要大边界)
+static float sliderToBound(int t) { return 10.f * powf(10000.f, t / 100.f); }
+static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) / 10.f) / logf(10000.f) * 100.f); }
 // 星云粒子数: 1e3..g_nebulaMax 对数映射 (上限 = 引擎显存估算的最大容量, main 里更新)
 static float sliderToNebulaN(int t) { return 1000.f * powf((float)g_nebulaMax / 1000.f, t / 100.f); }
 static int nebulaNToSlider(float n) { return (int)lroundf(logf(std::max(1000.f, n) / 1000.f) / logf((float)g_nebulaMax / 1000.f) * 100.f); }
@@ -204,9 +204,10 @@ static int cloudCountToSlider(float n) { return (int)lroundf(logf(std::max(10.f,
 // 粒子团单粒子质量: 0.1..100 对数映射
 static float sliderToCloudMass(int t) { return 0.1f * powf(1000.f, t / 100.f); }
 static int cloudMassToSlider(float m) { return (int)lroundf(logf(std::max(0.1f, m) / 0.1f) / logf(1000.f) * 100.f); }
-// 星云密度: 0.1..100 对数映射 (ρ=1 居中); 半径 = CLOUD_BASE_R / ∛ρ (密度大→半径小→更密)
-static float sliderToCloudDensity(int t) { return 0.1f * powf(1000.f, t / 100.f); }
-static int cloudDensityToSlider(float d) { return (int)lroundf(logf(std::max(0.1f, d) / 0.1f) / logf(1000.f) * 100.f); }
+// 星云密度: 0.01..10000 对数映射 (跨 6 个数量级, ρ=1 居中); 半径 = CLOUD_BASE_R / ∛ρ
+static constexpr float CLOUD_DENS_MIN = 0.01f, CLOUD_DENS_MAX = 10000.f;
+static float sliderToCloudDensity(int t) { return CLOUD_DENS_MIN * powf(CLOUD_DENS_MAX / CLOUD_DENS_MIN, t / 100.f); }
+static int cloudDensityToSlider(float d) { return (int)lroundf(logf(std::max(CLOUD_DENS_MIN, d) / CLOUD_DENS_MIN) / logf(CLOUD_DENS_MAX / CLOUD_DENS_MIN) * 100.f); }
 
 // ---- 保存历史 ----
 static void refreshHistLabel() {
@@ -573,6 +574,46 @@ void GLView::applyPreset(int which) {
       float menc = mtot * std::min(1.f, r / 0.9f) * 0.9f;
       float v = sqrtf(G * menc / r) * (0.92f + 0.16f * (float)urand());
       push(it[0], it[1], -it[1] / r * v, it[0] / r * v, it[2]);
+    }
+  } else if (which == 4) {     // 宇宙: 均匀盘 + 哈勃膨胀 + 位移场扰动 → 引力不稳定性成纤成团
+    P->eps = 0.06f; P->bound = 1500.f;
+    P->zoom = 0.35f;   // 视野适配宇宙半径 3.0
+    int n = std::max(1000, std::min((int)g_nebulaMax, g_nebulaN));
+    const float R_UNIV = 3.0f;      // 宇宙半径 (世界单位, 适配默认视野)
+    const float H = 0.02f;          // 哈勃膨胀分量 (轻微径向)
+    const float AMP = 0.08f;        // 位移场幅度 (初始密度扰动种子)
+    const float MTOT_U = 1200.f;    // 总质量
+    // 均匀盘旋转支撑: M(r)=Mtot·(r/R)² → v_circ = r·√(G·Mtot/R²) (刚体旋转)
+    const float OMEGA = sqrtf(G * MTOT_U / (R_UNIV * R_UNIV));
+    // 若干低波数正弦波叠加成位移场 psi(r) (2D 无旋位移)
+    const int NW = 6;
+    std::array<float, NW> kx, ky, kz, px, py;
+    for (int w = 0; w < NW; w++) {
+      float ang = (float)(urand() * 6.2831853);
+      float rk = 1.0f + 2.0f * (float)urand();
+      kx[w] = rk * cosf(ang); ky[w] = rk * sinf(ang); kz[w] = (float)(urand() * 6.2831853);
+      px[w] = (float)(urand() * 6.2831853); py[w] = (float)(urand() * 6.2831853);
+    }
+    auto psi = [&](float X, float Y, float* dx, float* dy) {
+      float sx = 0.f, sy = 0.f;
+      for (int w = 0; w < NW; w++) {
+        float c = cosf(kx[w] * X + ky[w] * Y + kz[w] + px[w]);
+        sx += cosf(ky[w] * 3.1f) * c; sy += sinf(kx[w] * 3.1f + py[w]) * c;
+      }
+      *dx = AMP * sx / NW; *dy = AMP * sy / NW;
+    };
+    float mm = MTOT_U / n;
+    for (int i = 0; i < n; i++) {
+      double a = urand() * 6.283185307179586;
+      float rr = R_UNIV * sqrtf((float)urand());          // 均匀面密度
+      float X0 = rr * cosf((float)a), Y0 = rr * sinf((float)a);
+      float dxp, dyp; psi(X0, Y0, &dxp, &dyp);
+      float X = X0 + dxp, Y = Y0 + dyp;                    // Zeldovich 位移: 位置扰动
+      // 旋转支撑 + 轻微哈勃 + 小热弥散: 防止全球塌缩, 让扰动长成纤维/团块
+      float th = 0.05f * ((float)urand() - 0.5f);
+      float vx = -OMEGA * Y0 + H * X0 + th;
+      float vy =  OMEGA * X0 + H * Y0 + th;
+      push(X, Y, vx, vy, mm);
     }
   } else {                     // 星云 (粒子数由滑块决定, 1e3~1e6)
     P->eps = 0.06f; P->bound = 50.f;   // 星云仍用较小边界, 保持 BH 包围盒紧凑
@@ -1263,7 +1304,8 @@ int main(int argc, char** argv) {
   QObject::connect(sNeb, &QSlider::valueChanged, [&](int v) {
     g_nebulaN = (int)lroundf(sliderToNebulaN(v));
     syncNebLabel();
-    if (g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
+    // 正在看星云(3)或宇宙(4)时即时重建 (两者都用星云粒子数)
+    if (g_view && (g_lastPreset == 3 || g_lastPreset == 4)) g_view->applyPreset(g_lastPreset);
   });
 
   // ---- 功能3: 带速度星云 (勾选后右键放置) ----
@@ -1324,8 +1366,8 @@ int main(int argc, char** argv) {
 
   dbg_phase("presets");
   auto* presets = new QHBoxLayout();
-  const char* names[4] = {"双星", "八字三体", "星团", "星云"};
-  for (int i = 0; i < 4; i++) {
+  const char* names[5] = {"双星", "八字三体", "星团", "星云", "宇宙"};
+  for (int i = 0; i < 5; i++) {
     auto* b = new QPushButton(QString::fromUtf8(names[i]), panel);
     presets->addWidget(b);
     QObject::connect(b, &QPushButton::clicked, [&, i]() {
