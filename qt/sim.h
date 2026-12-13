@@ -23,9 +23,19 @@ void clear();
 // 批量追加天体 (一次拷贝, 星云团用); 返回实际添加数
 int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
                const float* m, int count);
+// 带粒子种类 (species: 0=上夸克u 1=下夸克d 2=电子e- 3=正电子e+ 4=光子γ 5=胶子g 6=中微子ν)
+int add_bodies_kind(const float* x, const float* y, const float* vx, const float* vy,
+                    const float* m, const int* species, int count);
 int add_body(float x, float y, float vx, float vy, float m);
 void zero_momentum();
 void remove_outside(float bound);
+
+// 粒子物理模式 (小规模直和, 仅验证可行性): 库仑+洛伦兹+强+弱, 不建树/不合并
+// alphaS/sigma: 强作用 Cornell 势 V=-4αs/3r+σr 的库仑项与弦张力; rConf 截断; rWeak 弱作用程
+void set_particle_mode(bool on);
+bool particle_mode();
+void set_particle_params(float kE, float kB, float alphaS, float sigma, float kW,
+                         float rConf, float rWeak);
 
 // 一个子步 (内部按 N 选直和 / BH)
 void step(float dt, float g, float eps);
@@ -114,6 +124,7 @@ long long last_save_bytes();
 // 测试钩子: 单独跑一次碰撞合并, 并把状态拷回主机做数值核对
 void merge_once();
 int fetch_all(float* x, float* y, float* vx, float* vy, float* m, int cap);
+int fetch_species(int* sp, int cap);
 
 // CUDA-GL 互操作 (在 GL 上下文中调用)
 int gl_register(unsigned vbo, void** res);

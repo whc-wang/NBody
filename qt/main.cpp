@@ -99,6 +99,7 @@ static bool g_fromStdin = false;          // --load-from 是否来自 stdin (全
 static QSlider* g_boundSlider = nullptr;  // 供预设同步空间边界显示
 static int g_nebulaN = 6000;   // 星云预设初始粒子数 (滑块上限 = 引擎最大, 见 g_nebulaMax)
 static int g_universeN = 20000; // 宇宙预设初始粒子数 (独立滑块, 同星云对数映射)
+static int g_particleN = 800;   // 粒子物理预设目标粒子数 (小规模直和; 由簇数间接控制)
 static int g_lastPreset = -1;  // 最近应用的预设 (星云数滑块变化时即时刷新用)
 static long long g_nebulaMax = 1000000;   // 星云滑块上限, main 里按引擎显存更新
 // ---- 功能3: 带速度的粒子团放置 ----
@@ -154,8 +155,19 @@ void main(){ vec3 p = texture(u_prev, v_uv).rgb;
 static const char* VS_BODY = R"(#version 330 core
 layout(location=0) in vec2 a_pos;
 layout(location=1) in float a_m;
+layout(location=2) in int a_kind;
 uniform vec2 u_scale; uniform vec2 u_center; uniform float u_rmin; uniform float u_rho; uniform float u_quad; uniform int u_cull;
-out vec2 v_uv; out vec3 v_col;
+uniform int u_palette; uniform float u_rscale;
+out vec2 v_uv; out vec3 v_col; flat out int v_kind;
+vec3 palette(int k){   // 粒子种类颜色 (硬编码, 避免数组 uniform 兼容问题)
+  if (k == 0) return vec3(1.00, 0.30, 0.25);   // 上夸克 u 红
+  if (k == 1) return vec3(0.30, 0.55, 1.00);   // 下夸克 d 蓝
+  if (k == 2) return vec3(0.30, 1.00, 0.95);   // 电子 e-  青
+  if (k == 3) return vec3(1.00, 0.90, 0.30);   // 正电子 e+ 黄
+  if (k == 4) return vec3(1.00, 1.00, 1.00);   // 光子 γ   白
+  if (k == 5) return vec3(0.35, 1.00, 0.45);   // 胶子 g   绿
+  return vec3(0.75, 0.60, 1.00);               // 中微子 ν 紫
+}
 vec3 colorOf(float m){
   float t = clamp((log2(m)-1.5)/9.0, 0.0, 1.0);
   vec3 c;
@@ -166,17 +178,19 @@ vec3 colorOf(float m){
 }
 void main(){
   vec2 c = vec2((gl_VertexID==1||gl_VertexID==3)?1.0:-1.0, (gl_VertexID>=2)?1.0:-1.0);
-  float r = max(0.0032*pow(a_m / u_rho, 1.0/3.0), u_rmin);   // 半径 = k·∛(m/ρ), 与碰撞判据同式
+  float r = max(0.0032*pow(a_m / u_rho, 1.0/3.0), u_rmin) * u_rscale;   // 半径 = k·∛(m/ρ); u_rscale 粒子模式放大以便可见
   vec2 ndc = (a_pos - u_center)*u_scale;
   // 视口外实例整块推出裁剪区: 片元与混合开销为零
   if (u_cull != 0) {
     vec2 hs = r*u_quad*u_scale;
     if (abs(ndc.x) > 1.0+abs(hs.x) || abs(ndc.y) > 1.0+abs(hs.y)) {
-      gl_Position = vec4(3.0, 3.0, 0.0, 1.0); v_uv = c; v_col = vec3(0.0); return;
+      gl_Position = vec4(3.0, 3.0, 0.0, 1.0); v_uv = c; v_col = vec3(0.0); v_kind = 0; return;
     }
   }
   gl_Position = vec4(ndc + c*r*u_quad*u_scale, 0.0, 1.0);
-  v_uv = c; v_col = colorOf(a_m);
+  v_uv = c;
+  v_kind = (a_kind < 0 || a_kind > 6) ? 0 : a_kind;
+  v_col = (u_palette != 0) ? palette(v_kind) : colorOf(a_m);   // 粒子模式按种类上色, 引力模式按质量
 })";
 static const char* FS_BODY = R"(#version 330 core
 in vec2 v_uv; in vec3 v_col; out vec4 o;
@@ -240,6 +254,9 @@ static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) /
 // 星云粒子数: 1e3..g_nebulaMax 对数映射 (上限 = 引擎显存估算的最大容量, main 里更新)
 static float sliderToNebulaN(int t) { return 1000.f * powf((float)g_nebulaMax / 1000.f, t / 100.f); }
 static int nebulaNToSlider(float n) { return (int)lroundf(logf(std::max(1000.f, n) / 1000.f) / logf((float)g_nebulaMax / 1000.f) * 100.f); }
+// 粒子物理模式粒子数: 100..3000 对数映射 (小规模直和)
+static float sliderToParticleN(int t) { return 100.f * powf(30.f, t / 100.f); }
+static int particleNToSlider(float n) { return (int)lroundf(logf(std::max(100.f, n) / 100.f) / logf(30.f) * 100.f); }
 // 粒子团数量: 10..5000 对数映射
 static float sliderToCloudCount(int t) { return 10.f * powf(500.f, t / 100.f); }
 static int cloudCountToSlider(float n) { return (int)lroundf(logf(std::max(10.f, n) / 10.f) / logf(500.f) * 100.f); }
@@ -387,9 +404,14 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   GLuint fadeProg = 0, bodyProg = 0, bodyTexProg = 0, lineProg = 0;
   GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0;
   GLuint vboRender = 0, vboLine = 0, spriteTex = 0;
+  GLuint vboKind = 0;               // 粒子种类 (int/体), 仅粒子物理模式用
+  int kindCap = 65536;              // 种类 VBO 容量 (粒子模式 N 很小, 固定即可)
+  std::vector<int> kindHost;        // 主机侧种类镜像 (与 body 顺序一致)
+  bool kindDirty = false;           // 需要重新上传种类 VBO
   GLuint fbo[2] = {0, 0}, tex[2] = {0, 0};
   int tw = 0, th = 0;
   GLint uPrev, uMul, uDecay, uBodyScale, uBodyCenter, uBodyRMin, uBodyRho, uBodyQuad, uBodyCull, uLineScale, uLineCenter, uLineColor, uSprite;
+  GLint uPalette = -1, uRScale = -1;   // 粒子模式: 种类着色开关 + 半径倍率
   bool interop = false;
   void* cudaRes = nullptr;          // cudaGraphicsResource_t
   std::vector<float> hostStage;     // staging 回退
@@ -464,6 +486,8 @@ void GLView::initializeGL() {
   uLineCenter = glGetUniformLocation(lineProg, "u_center");
   uLineColor = glGetUniformLocation(lineProg, "u_color");
   uSprite = glGetUniformLocation(bodyProg, "u_sprite");
+  uPalette = glGetUniformLocation(bodyProg, "u_palette");
+  uRScale = glGetUniformLocation(bodyProg, "u_rscale");
 
   glGenVertexArrays(1, &vaoQuad);
   glGenVertexArrays(1, &vaoBody);
@@ -483,6 +507,13 @@ void GLView::initializeGL() {
     glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, 12, (void*)8);
     glVertexAttribDivisor(0, 1);
     glVertexAttribDivisor(1, 1);
+    // 粒子种类: 独立 int VBO (仅粒子物理模式用, 固定小容量; 引力模式 u_palette=0 忽略)
+    glGenBuffers(1, &vboKind);
+    glBindBuffer(GL_ARRAY_BUFFER, vboKind);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)kindCap * 4, nullptr, GL_DYNAMIC_DRAW);
+    glEnableVertexAttribArray(2);
+    glVertexAttribIPointer(2, 1, GL_INT, 0, (void*)0);
+    glVertexAttribDivisor(2, 1);
   }
 
   glGenBuffers(1, &vboLine);
@@ -538,6 +569,7 @@ void GLView::initializeGL() {
 
 void GLView::releaseGL() {
   if (cudaRes) { if (interop) sim::gl_unregister(cudaRes); cudaRes = nullptr; }
+  if (vboKind) { glDeleteBuffers(1, &vboKind); vboKind = 0; }
 }
 
 void GLView::ensureTargets(int w, int h) {
@@ -636,8 +668,10 @@ void GLView::spawnCloud(float cx, float cy, float r, float* xs, float* ys, float
 
 void GLView::applyPreset(int which) {
   g_lastPreset = which;
+  sim::set_particle_mode(which == 5);   // 只有"粒子"预设进粒子物理模式
   const float G = P->g;
   std::vector<float> x, y, vx, vy, m;
+  std::vector<int> sp;                  // 粒子种类 (仅 which==5 填充)
   auto push = [&](float X, float Y, float VX, float VY, float M) {
     x.push_back(X); y.push_back(Y); vx.push_back(VX); vy.push_back(VY); m.push_back(M);
   };
@@ -713,6 +747,34 @@ void GLView::applyPreset(int which) {
       float vy =  OMEGA * X0 + H * Y0 + th;
       push(X, Y, vx, vy, mm);
     }
+  } else if (which == 5) {     // 粒子物理 (test): 微观模拟 — 质子簇(u,u,d)+电子 + e+e- 对
+    P->eps = 0.03f; P->bound = 10.f; P->zoom = 0.4f; P->timeScale = 0.3f;
+    // Cornell: alphaS(库仑项) / sigma(弦张力); 弱作用程 rWeak 极短
+    sim::set_particle_params(0.05f, 0.005f, 0.05f, 0.5f, 0.0002f, 0.25f, 0.05f);
+    const float R = 2.0f;
+    const float MU = 0.6f, MD = 0.6f, ME = 0.2f;
+    int ncl = std::max(12, std::min(400, g_particleN / 5));
+    for (int c = 0; c < ncl; c++) {
+      float ang = (float)(urand() * 6.2831853), rr = R * sqrtf((float)urand());
+      float cx = rr * cosf(ang), cy = rr * sinf(ang);
+      const int qk[3] = {0, 0, 1};   // 质子 = u,u,d (净电荷 +1)
+      for (int q = 0; q < 3; q++) {
+        float a2 = (float)(urand() * 6.2831853) + q * 2.0944f;
+        float dr = 0.18f + 0.05f * (float)urand();
+        push(cx + dr * cosf(a2), cy + dr * sinf(a2), 0.f, 0.f, qk[q] ? MD : MU);
+        sp.push_back(qk[q]);
+      }
+      float ea = (float)(urand() * 6.2831853), er = 0.5f + 0.2f * (float)urand();
+      push(cx + er * cosf(ea), cy + er * sinf(ea), 0.f, 0.f, ME);
+      sp.push_back(2);   // 电子 (库仑吸引, 氢原子式)
+    }
+    int npair = std::max(4, ncl / 4);
+    for (int i = 0; i < npair; i++) {
+      float a = (float)(urand() * 6.2831853), r = R * sqrtf((float)urand());
+      float X = r * cosf(a), Y = r * sinf(a);
+      push(X, Y, 0.f, 0.f, ME); sp.push_back(3);          // 正电子 e+
+      push(X + 0.4f, Y, 0.f, 0.f, ME); sp.push_back(2);   // 电子 e- (库仑束缚对)
+    }
   } else {                     // 星云 (粒子数由滑块决定, 1e3~1e6)
     P->eps = 0.06f; P->bound = 50.f;   // 星云仍用较小边界, 保持 BH 包围盒紧凑
     int n = std::max(1000, std::min((int)g_nebulaMax, g_nebulaN));
@@ -753,7 +815,14 @@ void GLView::applyPreset(int which) {
       push(X, Y, -Y / e.r * v * jit, X / e.r * v * jit, e.m * kk);
     }
   }
-  sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), (int)x.size());
+  if (which == 5 && (int)sp.size() == (int)x.size()) {
+    sim::add_bodies_kind(x.data(), y.data(), vx.data(), vy.data(), m.data(), sp.data(), (int)x.size());
+    kindHost = sp;        // 种类镜像 → 上传到 kind VBO
+    kindDirty = true;
+  } else {
+    sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), (int)x.size());
+    kindHost.clear();
+  }
   sim::zero_momentum();
   fprintf(stderr, "PRESET %d bodies=%zu\n", which, x.size());   // 供脚本化验证粒子数 (stderr: 不污染 --stdout 存档管道)
   fflush(stderr);
@@ -904,7 +973,7 @@ void GLView::paintGL() {
     int sub = std::min(n0 > 1500 ? 4 : 32, std::max(1, (int)lround(total * rate)));
     float d = (float)(total / sub);
     for (int s = 0; s < sub; s++) sim::step(d, P->g, P->eps);
-    sim::remove_outside(P->bound);
+    if (!sim::particle_mode()) sim::remove_outside(P->bound);   // 粒子模式不重排 (保持种类对齐)
     g_simDays += total;
   }
   sim::Stats st = sim::stats();
@@ -961,6 +1030,18 @@ void GLView::paintGL() {
   effQuad = g_quad_scale > 0.f ? g_quad_scale : autoQuad(n);
   glUniform1f(uBodyQuad, effQuad);
   glUniform1i(uBodyCull, g_cull ? 1 : 0);
+  // 粒子模式: 按种类上色 (颜色在着色器内硬编码) + 半径放大
+  glUniform1i(uPalette, sim::particle_mode() ? 1 : 0);
+  glUniform1f(uRScale, sim::particle_mode() ? 6.0f : 1.0f);   // 粒子模式放大半径 (质量小→半径亚像素)
+  // 粒子种类 VBO: 预设切换时重传 (粒子模式无重排, 一次即可)
+  if (kindDirty && vboKind) {
+    int kc = std::min((int)kindHost.size(), kindCap);
+    if (kc > 0) {
+      glBindBuffer(GL_ARRAY_BUFFER, vboKind);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)kc * 4, kindHost.data());
+    }
+    kindDirty = false;
+  }
   if (!g_analytic) { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, spriteTex); glUniform1i(uSprite, 0); }
   glBindVertexArray(vaoBody);
   if (n > 0) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
@@ -1017,8 +1098,9 @@ void GLView::paintGL() {
     char limStr[32] = "";
     if (g_lastLimiter < 0.999f)
       snprintf(limStr, sizeof(limStr), " | 限速 x%.2f", g_lastLimiter);
+    const char* modeStr = st.mode == 2 ? "粒子·4力" : (st.mode ? "Barnes-Hut" : "直和");
     snprintf(buf, sizeof(buf), "天体 %d | FPS %.0f\n%s | 步 %.2f ms%s\n节点 %d | 光晕 x%.1f",
-             n, fps, st.mode ? "Barnes-Hut" : "直和", st.step_ms, limStr, st.nodes, effQuad);
+             n, fps, modeStr, st.step_ms, limStr, st.nodes, effQuad);
     g_stats->setText(QString::fromUtf8(buf));
   }
 }
@@ -1118,7 +1200,7 @@ static void print_help() {
     "  --stdout              把存档内容打印到 stdout 而非写文件\n"
     "  --load-from [file]    从 file 读档; 未指定文件时从 stdin 读\n"
     "\n模拟:\n"
-    "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 (默认 0)\n"
+    "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 4=宇宙 5=粒子 (默认 0)\n"
     "  --nebula N            星云预设粒子数 1e3~引擎上限 (默认 6000, 支持 1e7 写法)\n"
     "  --universe N          宇宙预设粒子数 1e3~引擎上限 (默认 20000, 与星云独立)\n"
     "  --add N               追加 N 个盘面粒子\n"
@@ -1509,6 +1591,27 @@ int main(int argc, char** argv) {
     if (!g_restoringParams && g_view && g_lastPreset == 4) g_view->applyPreset(4);   // 正在看宇宙时即时重建
   });
 
+  // 粒子物理预设粒子数 (小规模直和 100~3000; 实际由质子簇数间接决定)
+  auto* rowPart = new QHBoxLayout();
+  auto* labPart = new QLabel(QString::fromUtf8("粒子数"), panel);
+  labPart->setStyleSheet("color:#cfd8ea;");
+  auto* sPart = new QSlider(Qt::Horizontal, panel);
+  sPart->setRange(0, 100);
+  sPart->setValue(particleNToSlider(g_particleN));
+  auto* vPart = new QLabel(panel);
+  vPart->setMinimumWidth(56);
+  vPart->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+  vPart->setStyleSheet("color:#7f92b5;");
+  rowPart->addWidget(labPart); rowPart->addWidget(sPart, 1); rowPart->addWidget(vPart);
+  pv->addLayout(rowPart);
+  auto syncPartLabel = [&]() { vPart->setText(QString::number((int)g_particleN)); };
+  syncPartLabel();
+  QObject::connect(sPart, &QSlider::valueChanged, [&](int v) {
+    g_particleN = (int)lroundf(sliderToParticleN(v));
+    syncPartLabel();
+    if (g_view && g_lastPreset == 5) g_view->applyPreset(5);   // 正在看粒子时即时重建
+  });
+
   // ---- 功能3: 带速度星云 (勾选后右键放置) ----
   dbg_phase("velcloud");
   auto* rowVm = new QHBoxLayout();
@@ -1616,11 +1719,11 @@ int main(int argc, char** argv) {
   };
 
   dbg_phase("presets");
-  auto* presets = new QHBoxLayout();
-  const char* names[5] = {"双星", "八字三体", "星团", "星云", "宇宙"};
-  for (int i = 0; i < 5; i++) {
+  auto* presets = new QGridLayout();   // 2×3 网格: 6 个预设按钮在窄面板里不挤
+  const char* names[6] = {"双星", "八字三体", "星团", "星云", "宇宙", "粒子"};
+  for (int i = 0; i < 6; i++) {
     auto* b = new QPushButton(QString::fromUtf8(names[i]), panel);
-    presets->addWidget(b);
+    presets->addWidget(b, i / 3, i % 3);
     QObject::connect(b, &QPushButton::clicked, [&, i]() {
       if (g_view) g_view->applyPreset(i);
       syncLabels();
