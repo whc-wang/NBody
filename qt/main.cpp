@@ -1227,6 +1227,12 @@ int main(int argc, char** argv) {
 
   // 功能5: QSplitter 使面板宽度可调 (拖动分隔条); 初始 g_panelWidth
   auto* splitter = new QSplitter(Qt::Horizontal, &win);
+  // 分割条加宽并显色: 全局 QWidget 样式会把 handle 涂成与背景同色 → 看不见/抓不住, 需显式覆盖
+  splitter->setHandleWidth(6);
+  splitter->setChildrenCollapsible(false);
+  splitter->setStyleSheet(
+      "QSplitter::handle { background:#243a5e; }"
+      "QSplitter::handle:hover { background:#3a5c92; }");
   auto* panel = new QWidget(splitter);
   panel->setMinimumWidth(180);
   auto* pv = new QVBoxLayout(panel);
@@ -1576,6 +1582,7 @@ int main(int argc, char** argv) {
   splitter->setStretchFactor(0, 0);
   splitter->setStretchFactor(1, 1);
   splitter->setSizes({g_panelWidth, 900});
+  if (auto* h = splitter->handle(1)) h->setCursor(Qt::SplitHCursor);   // 悬停分割线显示左右调整光标
   root->addWidget(splitter);
 
   auto* timer = new QTimer(&win);
