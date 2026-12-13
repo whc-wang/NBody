@@ -281,6 +281,16 @@ static const char* FS_PLANE = R"(#version 330 core
 uniform vec4 u_color;
 out vec4 o;
 void main(){ o = u_color; })";
+// 格点规范场: 链接线段 (位置 + 颜色)
+static const char* VS_LATTICE = R"(#version 330 core
+layout(location=0) in vec3 a_pos;
+layout(location=1) in vec3 a_col;
+uniform mat4 u_viewProj;
+out vec3 v_col;
+void main(){ gl_Position = u_viewProj * vec4(a_pos, 1.0); v_col = a_col; })";
+static const char* FS_LATTICE = R"(#version 330 core
+in vec3 v_col; out vec4 o;
+void main(){ o = vec4(v_col, 1.0); })";
 static const char* FS_BODY = R"(#version 330 core
 uniform float u_bright;
 in vec2 v_uv; in vec3 v_col; out vec4 o;
@@ -352,6 +362,89 @@ static void m4_lookAt(float* o, float ex, float ey, float ez, float cx, float cy
   o[13] = -(ux * ex + uy * ey + uz * ez);
   o[14] = (fx * ex + fy * ey + fz * ez);
   o[15] = 1.f;
+}
+
+/* ---------------- SU(2) 格点规范场 (3D, Metropolis) ---------------- */
+// 链接 U_μ(x) ∈ SU(2), 用单位四元数表示 (w,x,y,z)。Wilson 作用量 S=β·Σ_p(1-w_p)。
+static double urand();   // 前置声明 (定义在下方)
+struct Quat { float w, x, y, z; };
+static inline Quat qmul(const Quat& a, const Quat& b) {
+  return { a.w*b.w - a.x*b.x - a.y*b.y - a.z*b.z,
+           a.w*b.x + a.x*b.w + a.y*b.z - a.z*b.y,
+           a.w*b.y - a.x*b.z + a.y*b.w + a.z*b.x,
+           a.w*b.z + a.x*b.y - a.y*b.x + a.z*b.w };
+}
+static inline Quat qconj(const Quat& q) { return { q.w, -q.x, -q.y, -q.z }; }
+static inline Quat qnorm(Quat q) {
+  float n = sqrtf(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z) + 1e-9f;
+  return { q.w/n, q.x/n, q.y/n, q.z/n };
+}
+static const int LATT_L = 12;                    // 格点边长 L (L³)
+static std::vector<Quat> g_links;                // 3*L³ 链接
+static std::vector<float> g_latStr;              // 每链接场强 (着色)
+static bool g_latticeInit = false;
+static bool g_latticeMode = false;               // 是否显示格点规范场模式
+static float g_beta = 2.3f;                      // 逆耦合 β
+static int g_sweepsPerFrame = 2;
+static int lIdx(int d, int x, int y, int z) {
+  const int L = LATT_L;
+  x = (x % L + L) % L; y = (y % L + L) % L; z = (z % L + L) % L;
+  return ((d * L + z) * L + y) * L + x;
+}
+static Quat& lGet(int d, int x, int y, int z) { return g_links[lIdx(d, x, y, z)]; }
+static Quat lPlaquette(int mu, int nu, int x, int y, int z) {
+  int xm = x + (mu == 0), ym = y + (mu == 1), zm = z + (mu == 2);
+  int xn = x + (nu == 0), yn = y + (nu == 1), zn = z + (nu == 2);
+  Quat a = lGet(mu, x, y, z), b = lGet(nu, xm, ym, zm);
+  Quat c = qconj(lGet(mu, xn, yn, zn)), d = qconj(lGet(nu, x, y, z));
+  return qmul(qmul(a, b), qmul(c, d));
+}
+static float latLocalAction(int mu, int x, int y, int z) {   // 该链接参与的 plaquette Σ(1-w_p)
+  float s = 0.f;
+  for (int nu = 0; nu < 3; nu++) {
+    if (nu == mu) continue;
+    s += 1.f - lPlaquette(mu, nu, x, y, z).w;
+    s += 1.f - lPlaquette(mu, nu, x - (nu == 0), y - (nu == 1), z - (nu == 2)).w;
+  }
+  return s;
+}
+static void latticeInit() {
+  const int L = LATT_L;
+  g_links.assign((size_t)3 * L * L * L, {1.f, 0.f, 0.f, 0.f});
+  for (auto& q : g_links) {          // 初始给一点随机扰动
+    float e = 0.6f;
+    q = qnorm({ 1.f, e*((float)urand()-0.5f), e*((float)urand()-0.5f), e*((float)urand()-0.5f) });
+  }
+  g_latStr.assign((size_t)3 * L * L * L, 0.f);
+  g_latticeInit = true;
+}
+static void latticeSweep(float beta) {
+  const int L = LATT_L;
+  for (int d = 0; d < 3; d++)
+    for (int z = 0; z < L; z++) for (int y = 0; y < L; y++) for (int x = 0; x < L; x++) {
+      Quat old = lGet(d, x, y, z);
+      float s0 = latLocalAction(d, x, y, z);
+      float e = 0.4f;
+      Quat r = qnorm({ 1.f, e*((float)urand()-0.5f), e*((float)urand()-0.5f), e*((float)urand()-0.5f) });
+      Quat neu = qmul(old, r);
+      lGet(d, x, y, z) = neu;
+      float s1 = latLocalAction(d, x, y, z);
+      float dS = beta * (s1 - s0);
+      if (dS > 0.f && expf(-dS) < (float)urand()) lGet(d, x, y, z) = old;   // Metropolis 拒绝
+    }
+}
+static void latticeStrength() {     // 每链接场强 (用于着色): 平均 (1-w_p)
+  const int L = LATT_L;
+  for (int d = 0; d < 3; d++)
+    for (int z = 0; z < L; z++) for (int y = 0; y < L; y++) for (int x = 0; x < L; x++) {
+      float s = 0.f; int c = 0;
+      for (int nu = 0; nu < 3; nu++) {
+        if (nu == d) continue;
+        s += 1.f - lPlaquette(d, nu, x, y, z).w; c++;
+        s += 1.f - lPlaquette(d, nu, x - (nu == 0), y - (nu == 1), z - (nu == 2)).w; c++;
+      }
+      g_latStr[lIdx(d, x, y, z)] = c ? s / c : 0.f;
+    }
 }
 
 /* ---------------- 共享参数 ---------------- */
@@ -517,6 +610,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   void ensureTargets(int w, int h);
   void releaseGL();
   void buildAimLines();
+  void paintLattice();   // 格点规范场模式渲染
   void spawnCloud(float cx, float cy, float r, float* xs, float* ys, float* vxs, float* vyvs, float* ms, int* cnt);
   // 功能3: 带速度的粒子团 (单团=拖拽半径内; 多团=固定数量散布)
   void spawnVelCloud(float cx, float cy, float vx, float vy,
@@ -533,6 +627,9 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   // GL 对象
   GLuint fadeProg = 0, bodyProg = 0, bodyTexProg = 0, lineProg = 0;
   GLuint body3DProg = 0, planeProg = 0;    // 3D 粒子 + 放置平面
+  GLuint latticeProg = 0, vaoLat = 0, vboLat = 0;   // 格点规范场
+  GLint uLatVP = -1;
+  std::vector<float> latVerts;             // 格点线段 (pos3+col3)*2/链接
   GLuint vaoQuad = 0, vaoBody = 0, vaoLine = 0, vaoPlane = 0, vaoFlux = 0;
   GLuint vboRender = 0, vboLine = 0, spriteTex = 0, vboPlane = 0, vboFlux = 0;
   std::vector<float> fluxHost;             // 色流管线段主机缓冲
@@ -614,6 +711,7 @@ void GLView::initializeGL() {
   bodyProg = linkProgram(VS_BODY, bodyFs);
   body3DProg = linkProgram(VS_BODY3D, bodyFs);   // 3D 粒子 (复用 FS_BODY: u_bright + 圆盘辉光)
   planeProg = linkProgram(VS_PLANE, FS_PLANE);
+  latticeProg = linkProgram(VS_LATTICE, FS_LATTICE);
   lineProg = linkProgram(VS_LINE, FS_LINE);
   uPrev = glGetUniformLocation(fadeProg, "u_prev");
   uMul = glGetUniformLocation(fadeProg, "u_mul");
@@ -638,6 +736,7 @@ void GLView::initializeGL() {
   uBright3D = glGetUniformLocation(body3DProg, "u_bright");
   uPlaneVP = glGetUniformLocation(planeProg, "u_viewProj");
   uPlaneColor = glGetUniformLocation(planeProg, "u_color");
+  uLatVP = glGetUniformLocation(latticeProg, "u_viewProj");
 
   glGenVertexArrays(1, &vaoQuad);
   glGenVertexArrays(1, &vaoBody);
@@ -691,6 +790,19 @@ void GLView::initializeGL() {
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 12, (void*)0);
   fluxHost.resize(65536 * 6);
+
+  // 格点规范场线段 (pos3+col3 per vertex, 2 vertex/link, 3*L³ links)
+  glGenVertexArrays(1, &vaoLat);
+  glGenBuffers(1, &vboLat);
+  glBindVertexArray(vaoLat);
+  glBindBuffer(GL_ARRAY_BUFFER, vboLat);
+  size_t latBytes = (size_t)3 * LATT_L * LATT_L * LATT_L * 2 * 6 * 4;
+  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)latBytes, nullptr, GL_DYNAMIC_DRAW);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 24, (void*)0);
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 24, (void*)12);
+  latVerts.resize((size_t)3 * LATT_L * LATT_L * LATT_L * 2 * 6);
 
   // CUDA-GL 互操作 (无窗口模式无 VBO 数据, 跳过)
   if (!g_staging && !g_nowindow) {
@@ -1070,7 +1182,7 @@ void GLView::placeAtom(int Z, int N, int Q, bool anti) {
 void GLView::mousePressEvent(QMouseEvent* e) {
   e->accept();
   setFocus();   // 保证键盘 (WASD/Space/Ctrl/[/]) 事件到本控件
-  if (sim::particle_mode()) {   // 3D: 左键轨道旋转, 右键在放置平面发射
+  if (sim::particle_mode() || g_latticeMode) {   // 3D: 左键轨道旋转, 右键发射
     if (e->button() == Qt::LeftButton) {
       dragMode = 5; lastMX = (float)e->localPos().x(); lastMY = (float)e->localPos().y();
     } else if (e->button() == Qt::RightButton) {
@@ -1096,7 +1208,7 @@ void GLView::mousePressEvent(QMouseEvent* e) {
 
 void GLView::mouseMoveEvent(QMouseEvent* e) {
   if (!dragMode) return;
-  if (sim::particle_mode()) {   // 3D 轨道旋转
+  if (sim::particle_mode() || g_latticeMode) {   // 3D 轨道旋转
     if (dragMode == 5) {
       float x = (float)e->localPos().x(), y = (float)e->localPos().y();
       float sy = g_invHoriz ? -1.f : 1.f, sv = g_invVert ? -1.f : 1.f;
@@ -1127,7 +1239,7 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
 
 void GLView::mouseReleaseEvent(QMouseEvent* e) {
   if (!dragMode) return;
-  if (sim::particle_mode()) {   // 3D 发射
+  if (sim::particle_mode() || g_latticeMode) {   // 3D 发射
     if (dragMode == 1) {
       float dpx = (float)e->localPos().x() - firePressX, dpy = (float)e->localPos().y() - firePressY;
       float eye[3], fwd[3], right[3], up[3]; camBasis(eye, fwd, right, up);
@@ -1252,7 +1364,7 @@ void GLView::rayToPlane(float sx, float sy, float zPlane, float* out) {
 }
 
 void GLView::keyPressEvent(QKeyEvent* e) {
-  if (!sim::particle_mode()) { QOpenGLWidget::keyPressEvent(e); return; }
+  if (!sim::particle_mode() && !g_latticeMode) { QOpenGLWidget::keyPressEvent(e); return; }
   float step = camDist * 0.08f;
   // 水平前向 = -(sin yaw, cos yaw); 右向 = (-cos yaw, sin yaw)
   float fhx = -sinf(camYaw), fhy = -cosf(camYaw);
@@ -1316,7 +1428,64 @@ static inline float autoQuad(int n) {
   return std::min(8.f, std::max(2.f, q));
 }
 
+void GLView::paintLattice() {
+  if (!g_latticeInit) latticeInit();
+  for (int s = 0; s < g_sweepsPerFrame; s++) latticeSweep(g_beta);
+  latticeStrength();
+  const int L = LATT_L; const float S = 2.6f; const float cell = 2.f * S / L;
+  const float ox = -S, oy = -S, oz = -S;
+  size_t vi = 0;
+  for (int d = 0; d < 3; d++)
+    for (int z = 0; z < L; z++) for (int y = 0; y < L; y++) for (int x = 0; x < L; x++) {
+      float st = g_latStr[lIdx(d, x, y, z)];
+      float t = std::min(1.f, st * 3.5f);
+      float r = 0.12f + t * 0.95f, g = 0.20f + t * 0.85f, b = 0.85f - t * 0.55f;
+      float x0 = ox + x * cell, y0 = oy + y * cell, z0 = oz + z * cell;
+      float x1 = x0 + (d == 0 ? cell : 0.f), y1 = y0 + (d == 1 ? cell : 0.f), z1 = z0 + (d == 2 ? cell : 0.f);
+      latVerts[vi++] = x0; latVerts[vi++] = y0; latVerts[vi++] = z0; latVerts[vi++] = r; latVerts[vi++] = g; latVerts[vi++] = b;
+      latVerts[vi++] = x1; latVerts[vi++] = y1; latVerts[vi++] = z1; latVerts[vi++] = r; latVerts[vi++] = g; latVerts[vi++] = b;
+    }
+  int nLines = (int)(vi / 12);
+  int w = width() * devicePixelRatioF(), h = height() * devicePixelRatioF();
+  int fw = std::max(2, (int)lroundf(w * g_rscale)), fh = std::max(2, (int)lroundf(h * g_rscale));
+  ensureTargets(fw, fh);
+  float cp = cosf(camPitch), sp = sinf(camPitch);
+  float ex = camTarget[0] + camDist * cp * sinf(camYaw);
+  float ey = camTarget[1] + camDist * cp * cosf(camYaw);
+  float ez = camTarget[2] + camDist * sp;
+  float view[16], proj[16], vp[16];
+  m4_lookAt(view, ex, ey, ez, camTarget[0], camTarget[1], camTarget[2]);
+  m4_perspective(proj, 0.9f, (float)fw / std::max(1, fh), 0.05f, 500.f);
+  m4_mul(vp, proj, view);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+  glViewport(0, 0, fw, fh);
+  glClearColor(0.f, 0.f, 0.f, 1.f);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE);
+  glUseProgram(latticeProg);
+  glUniformMatrix4fv(uLatVP, 1, GL_FALSE, vp);
+  glBindVertexArray(vaoLat);
+  glBindBuffer(GL_ARRAY_BUFFER, vboLat);
+  glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)vi * 4, latVerts.data());
+  glDrawArrays(GL_LINES, 0, nLines * 2);
+  glDisable(GL_BLEND);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, defaultFramebufferObject());
+  glBlitFramebuffer(0, 0, fw, fh, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_FRAMEBUFFER, defaultFramebufferObject());
+  std::swap(tex[0], tex[1]); std::swap(fbo[0], fbo[1]);
+  g_frameCount++;
+  if (g_stats && (g_frameCount % 15 == 0)) {
+    float avg = 0; for (float v : g_latStr) avg += v; avg /= std::max<size_t>(1, g_latStr.size());
+    char buf[200];
+    snprintf(buf, sizeof(buf), "格点 SU(2) | L=%d | β=%.2f\n链接 %d | 平均场强 %.4f\n(a⁴ 格点 · Wilson 作用量 · Metropolis)",
+             LATT_L, g_beta, 3 * LATT_L * LATT_L * LATT_L, avg);
+    g_stats->setText(QString::fromUtf8(buf));
+  }
+}
+
 void GLView::paintGL() {
+  if (g_latticeMode) { paintLattice(); return; }
   // 上一帧的计时结果先收走 (帧首取, 保证不阻塞且能覆盖每帧)
   bool cFade = false, cBody = false, cLine = false, cAll = false;
   if (g_bench) {   // 先收上帧结果, 收到才给本帧起新查询
@@ -1943,6 +2112,24 @@ int main(int argc, char** argv) {
   pv->addLayout(invRow);
   QObject::connect(cbInvH, &QCheckBox::toggled, [](bool on) { g_invHoriz = on; });
   QObject::connect(cbInvV, &QCheckBox::toggled, [](bool on) { g_invVert = on; });
+
+  // ---- 格点规范场 (SU(2) Wilson + Metropolis) ----
+  auto* latTitle = new QLabel(QString::fromUtf8("格点规范场 (SU(2))"), panel);
+  latTitle->setStyleSheet("color:#8aa0c6; font-size:11px; border-top:1px solid #1b2a44; padding-top:6px;");
+  pv->addWidget(latTitle);
+  auto* cbLat = new QCheckBox(QString::fromUtf8("显示格点规范场 (Metropolis 更新)"), panel);
+  cbLat->setChecked(g_latticeMode);
+  pv->addWidget(cbLat);
+  QObject::connect(cbLat, &QCheckBox::toggled, [](bool on) { g_latticeMode = on; if (on && !g_latticeInit) latticeInit(); });
+  auto* latGrid = new QGridLayout();
+  QLabel *betaV, *swV;
+  auto* sBeta = mkSlider(panel, 10, 60, (int)lroundf(g_beta * 10.f), latGrid, 0, "β×10", &betaV);
+  auto* sSw = mkSlider(panel, 1, 20, g_sweepsPerFrame, latGrid, 1, "每帧扫描", &swV);
+  pv->addLayout(latGrid);
+  auto syncLat = [&]() { betaV->setText(QString::number(g_beta, 'f', 2)); swV->setText(QString::number(g_sweepsPerFrame)); };
+  syncLat();
+  QObject::connect(sBeta, &QSlider::valueChanged, [&](int v) { g_beta = v / 10.f; syncLat(); });
+  QObject::connect(sSw, &QSlider::valueChanged, [&](int v) { g_sweepsPerFrame = v; syncLat(); });
 
   dbg_phase("checkboxes");
 
