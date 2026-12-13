@@ -22,6 +22,8 @@ fi
 ARCH=${ARCH:-sm_86}
 
 QT=$(pkg-config --cflags --libs Qt5Widgets)
-echo "building: nvcc=$NVCC arch=$ARCH"
-"$NVCC" -O3 -std=c++17 -arch="$ARCH" -Xcompiler -fPIC $QT sim.cu main.cpp -o nbodyqt -lGL
-echo "OK: $(stat -c%s nbodyqt) bytes"
+OUT=${OUT:-nbodyqt}                 # 输出名: 默认 nbodyqt; 测试版用 OUT=nbodyqt-test
+SRCS=${SRCS:-"sim.cu main.cpp"}     # 源文件集: 可覆盖
+echo "building: nvcc=$NVCC arch=$ARCH -> $OUT"
+"$NVCC" -O3 -std=c++17 -arch="$ARCH" -Xcompiler -fPIC $QT $SRCS -o "$OUT" -lGL
+echo "OK: $(stat -c%s "$OUT") bytes"

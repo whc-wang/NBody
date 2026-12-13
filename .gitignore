@@ -1,5 +1,6 @@
 # 构建产物
 /qt/nbodyqt
+/qt/nbodyqt-test
 /gpu/bench
 /wasm/*.wasm
 /qt/*.o

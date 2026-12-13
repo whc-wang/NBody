@@ -30,11 +30,14 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonDocument>
+#include <QMessageBox>
 #include <cstdio>
 #include <fcntl.h>
 #include <unistd.h>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <cerrno>
 #include <vector>
 #include <algorithm>
 #include <array>
@@ -131,6 +134,8 @@ static QString uniqueSavePath(const QString& baseName) {
 static int g_panelWidth = 280;
 static int g_benchN = 0;
 static double g_benchSecs = 0;
+// 启动时的原始命令行 (QApplication 会改写 argv, 切换测试版时用它重建)
+static std::vector<std::string> g_origArgv;
 
 /* ---------------- GL 工具 ---------------- */
 static const char* VS_QUAD = R"(#version 330 core
@@ -1104,9 +1109,37 @@ static void print_help() {
   fflush(stdout);
 }
 
+// 用另一个二进制替换当前进程 (execv)。exec 会销毁本进程的 GL/CUDA 上下文,
+// 内核回收显存, 无需手动清理。失败 (返回) 时弹框提示。
+static bool relaunchAs(const char* binName) {
+  const QString exe = QCoreApplication::applicationDirPath() + "/" + QString::fromUtf8(binName);
+  if (!QFile::exists(exe)) {
+    QMessageBox::warning(nullptr, QString::fromUtf8("切换到测试版"),
+        QString::fromUtf8("未找到 %1。\n\n请先构建测试版:\n  git checkout test\n  bash qt/build_test.sh\n  git checkout main")
+            .arg(QString::fromUtf8(binName)));
+    return false;
+  }
+  std::vector<std::string> args = g_origArgv;
+  if (args.empty()) args.push_back(binName);
+  args[0] = exe.toStdString();
+  std::vector<char*> av;
+  av.reserve(args.size() + 1);
+  for (auto& s : args) av.push_back(const_cast<char*>(s.c_str()));
+  av.push_back(nullptr);
+  fflush(stdout); fflush(stderr);
+  execv(av[0], av.data());
+  const int e = errno;
+  perror("execv");
+  QMessageBox::critical(nullptr, QString::fromUtf8("切换到测试版"),
+      QString::fromUtf8("启动 %1 失败: %2").arg(QString::fromUtf8(binName), QString::fromLocal8Bit(strerror(e))));
+  return false;
+}
+
 int main(int argc, char** argv) {
   dbg_install();
   dbg_phase("main-enter");
+  // 保存原始 argv (QApplication 会改写 argv); 切换测试版时用它重建命令行
+  for (int i = 0; i < argc; i++) g_origArgv.emplace_back(argv[i]);
   // --load-from 统一在预解析处理: QApplication 构造会消费/改写 argv, 文件参数必须
   // 在其之前取出; 主循环里不再有 --load-from 分支 (两处并存会互相覆盖)
   for (int i = 1; i < argc; i++) {
@@ -1328,6 +1361,19 @@ int main(int argc, char** argv) {
           ? QString::fromUtf8("已导入 %1 个天体").arg(sim::count())
           : QString::fromUtf8("导入失败: 格式错误"));
   });
+
+  // 切换到测试版 (execv 用 nbodyqt-test 替换当前进程; 无窗口/基准模式或已是测试版时禁用)
+  auto* testRow = new QHBoxLayout();
+  auto* bTest = new QPushButton(QString::fromUtf8("切换到测试版"), panel);
+  if (QCoreApplication::applicationFilePath().contains("nbodyqt-test")) {
+    bTest->setText(QString::fromUtf8("已是测试版"));
+    bTest->setEnabled(false);
+  } else if (g_nowindow || g_bench) {
+    bTest->setEnabled(false);
+  }
+  testRow->addWidget(bTest);
+  pv->addLayout(testRow);
+  QObject::connect(bTest, &QPushButton::clicked, []() { relaunchAs("nbodyqt-test"); });
 
   dbg_phase("buttons-row");
   auto* wheelRow = new QHBoxLayout();
