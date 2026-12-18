@@ -37,6 +37,7 @@ bool g_prevExact = false;  // 上一步是否留下可用的 BH 树 (预览复�
 bool g_lightMerge = false; // 轻粒子 (m < LIGHT_MASS) 是否参与碰撞合并
 float g_rho = 1.0f;        // 粒子密度: 碰撞半径 r = 0.0032·∛(m/ρ), ρ=1 为原版
 int g_mode = 0;
+int g_heavyCount = 0;      // 当前重天体 (m >= LIGHT_MASS) 数; 用于跳过无意义 merge 流水
 
 // ---------------- BH 树 ----------------
 struct BHTree {
@@ -136,8 +137,12 @@ __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ 
                          int n, float g, float eps2) {
   __shared__ float sx[TBLK], sy[TBLK], sm[TBLK];
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const float xi = x[i], yi = y[i];
+  // 关键: 不能提前 return。末块部分线程退出后, __syncthreads 计数与共享 tile 未填槽位
+  // (sx/sy/sm[threadIdx.x]) 会变成残留垃圾/NaN; 必须全体线程参与 barrier 并填满 tile,
+  // 仅用 active 决定是否写回。
+  const bool active = (i < n);
+  const float xi = active ? x[i] : 0.f;
+  const float yi = active ? y[i] : 0.f;
   float accx = 0.f, accy = 0.f;
   for (int t0 = 0; t0 < n; t0 += TBLK) {
     int j = t0 + threadIdx.x;
@@ -153,39 +158,10 @@ __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ 
     }
     __syncthreads();
   }
-  ax[i] = accx; ay[i] = accy;
+  if (active) { ax[i] = accx; ay[i] = accy; }
 }
 
 // ---------------- BH 内核 ----------------
-__global__ void k_morton(uint32_t* keys, const float4* body, int n, const DBox* box) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  float4 b = body[i];
-  float inv = 65535.0f / box->ext;
-  uint32_t u = (uint32_t)fminf(65535.0f, fmaxf(0.0f, (b.x - box->xmin) * inv));
-  uint32_t v = (uint32_t)fminf(65535.0f, fmaxf(0.0f, (b.y - box->ymin) * inv));
-  keys[i] = part1by1(u) | (part1by1(v) << 1);
-}
-__global__ void k_iota(int* a, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) a[i] = i;
-}
-__global__ void k_gather4(float4* sb, const float4* body, const int* order, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  sb[i] = body[order[i]];
-}
-__global__ void k_root(const float4* sb, int n, const DBox* box, float4* nF, int2* nC) {
-  if (threadIdx.x || blockIdx.x) return;
-  float rh = box->rootHalf;
-  if (n == 1) { float4 b = sb[0]; nF[0] = make_float4(b.z, b.x, b.y, rh); nC[0] = make_int2(0, -1); }
-  else        { nF[0] = make_float4(0.f, 0.f, 0.f, rh);     nC[0] = make_int2(0, 0); }
-}
-__global__ void k_init0(const uint32_t* keysS, uint32_t* keysA, int* idxA, int* parA, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  keysA[i] = keysS[i]; idxA[i] = i; parA[i] = 0;
-}
 __global__ void k_flags_head(int* rankL, int* btot, const uint32_t* keysA, int shift, int m) {
   typedef cub::BlockScan<int, SBLK> BS;
   __shared__ typename BS::TempStorage tmp;
@@ -300,44 +276,44 @@ __global__ void k_make_link(const int* starts, const int* d_nNodes, const int* i
     }
   }
 }
-__global__ void k_flags_compact(int* rankL, int* btot, const uint32_t* keysIn, const int* rank,
-                                const int* starts, int shift, int m) {
+// 压缩下一层参与元素 (属于多体组的元素): 不再随机读 starts / 重算组号两次随机查表。
+// 一个元素属于多体组 <=> 相邻 key 前缀与它相同 (前或后), 只需邻居 key (合并访存)。
+// 原 scatter 需要的父节点号在此直接算好写回 rank[i] (之后 rank 不再被使用),
+// scatter 退化为纯流式拷贝, 去掉 starts/gRankL/boffB 的逐元素随机访问。
+__global__ void k_flags_compact(int* rankL, int* btot, const uint32_t* keysIn, int* rank,
+                                const int2* levInfo, const int* gRankL, const int* boffB,
+                                int L, int shift, int m) {
   typedef cub::BlockScan<int, SBLK> BS;
   __shared__ typename BS::TempStorage tmp;
   int i = blockIdx.x * SBLK + threadIdx.x;
   int alive = 0;
   if (i < m) {
     uint32_t cur = keysIn[i] >> shift;
-    uint32_t prev = (i == 0) ? 0xFFFFFFFFu : (keysIn[i - 1] >> shift);
-    int head = (i == 0 || cur != prev) ? 1 : 0;
-    int g = rank[i] + head - 1;
-    if (g < 0) {   // DBG: 捕获 g=-1 现场
-      printf("DBG compact: i=%d m=%d shift=%d rank[i]=%d head=%d g=%d cur_key=%08x prev_key=%08x\n",
-             i, m, shift, rank[i], head, g, cur, prev);
+    bool samePrev = (i > 0) && ((keysIn[i - 1] >> shift) == cur);
+    bool sameNext = (i + 1 < m) && ((keysIn[i + 1] >> shift) == cur);
+    alive = (samePrev || sameNext) ? 1 : 0;
+    if (alive) {
+      int head = samePrev ? 0 : 1;
+      int g = rank[i] + head - 1;
+      rank[i] = levInfo[L].x + gRankL[g] + boffB[g >> 8];
     }
-    if (g >= 0)
-      alive = (starts[g + 1] - starts[g] > 1) ? 1 : 0;
   }
   int excl = 0, agg = 0;
   BS(tmp).ExclusiveSum(alive, excl, agg);
-  if (i < m) rankL[i] = excl;
+  if (i < m) rankL[i] = alive ? excl : -1;
   if (threadIdx.x == 0) btot[blockIdx.x] = agg;
 }
 __global__ void k_scatter(const uint32_t* keysIn, const int* idxIn, const int* rankL,
-                          const int* boff, const int* rank, const int* starts,
-                          const int* gRankL, const int* boffB, const int2* levInfo, int L,
-                          int shift, uint32_t* keysOut, int* idxOut, int* parOut, int m) {
+                          const int* boff, const int* parIn,
+                          uint32_t* keysOut, int* idxOut, int* parOut, int m) {
   int i = blockIdx.x * SBLK + threadIdx.x;
   if (i >= m) return;
-  uint32_t cur = keysIn[i] >> shift;
-  uint32_t prev = (i == 0) ? 0xFFFFFFFFu : (keysIn[i - 1] >> shift);
-  int head = (i == 0 || cur != prev) ? 1 : 0;
-  int g = rank[i] + head - 1;
-  if (starts[g + 1] - starts[g] <= 1) return;
-  int q = rankL[i] + boff[blockIdx.x];
+  int r = rankL[i];
+  if (r < 0) return;
+  int q = r + boff[blockIdx.x];
   keysOut[q] = keysIn[i];
   idxOut[q] = idxIn[i];
-  parOut[q] = levInfo[L].x + gRankL[g] + boffB[g >> 8];
+  parOut[q] = parIn[i];
 }
 __global__ void k_aggregate(const int2* levInfo, int L, float4* nF, const int2* nC) {
   int2 li = levInfo[L];
@@ -421,13 +397,21 @@ __global__ void k_fill_render(float* dst, const float* x, const float* y, const 
 }
 
 // 只读源、只写目标缓冲 (不可原地紧凑: 线程执行顺序不定, 写前部槽位会覆盖别的线程还没读到的天体)
+// 输出位置: 块内 BlockScan 前缀 + 每块一次 atomicAdd; 避免每体一次全局原子造成的串行化。
 __global__ void k_remove_outside(const float* x, const float* y, const float* vx, const float* vy, const float* m,
                                  float* ox, float* oy, float* ovx, float* ovy, float* om,
                                  int n, int* counter, float bound, int cap) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  if (fabsf(x[i]) <= bound && fabsf(y[i]) <= bound) {
-    int k = atomicAdd(counter, 1);
+  typedef cub::BlockScan<int, SBLK> BS;
+  __shared__ typename BS::TempStorage tmp;
+  __shared__ int sbase;
+  int i = blockIdx.x * SBLK + threadIdx.x;
+  int keep = (i < n && fabsf(x[i]) <= bound && fabsf(y[i]) <= bound) ? 1 : 0;
+  int excl = 0, agg = 0;
+  BS(tmp).ExclusiveSum(keep, excl, agg);
+  if (threadIdx.x == 0) sbase = atomicAdd(counter, agg);
+  __syncthreads();
+  if (keep) {
+    int k = sbase + excl;
     if (k < cap) { ox[k] = x[i]; oy[k] = y[i]; ovx[k] = vx[i]; ovy[k] = vy[i]; om[k] = m[i]; }
   }
 }
@@ -465,6 +449,21 @@ __device__ __forceinline__ float body_radius(float m, float rho) {
 __global__ void k_fill_int(int* p, int v, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) p[i] = v;
+}
+
+// 统计重天体数 (m >= LIGHT_MASS): 块内归约 + 每块一次原子加
+// n 从设备侧读 (writeback 的存活计数), 省一次 D2H 往返。
+__global__ void k_count_heavy(const float* __restrict__ m, const int* __restrict__ nptr, int* out) {
+  __shared__ int sm[SBLK];
+  int n = *nptr;
+  int i = blockIdx.x * SBLK + threadIdx.x;
+  sm[threadIdx.x] = (i < n && m[i] >= LIGHT_MASS) ? 1 : 0;
+  __syncthreads();
+  for (int off = SBLK / 2; off > 0; off >>= 1) {
+    if (threadIdx.x < off) sm[threadIdx.x] += sm[threadIdx.x + off];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0 && sm[0]) atomicAdd(out, sm[0]);
 }
 
 // 合并流水分段计时 (DBG_PROF=1): 全局静态, 避免 lambda 模板在 cicc 上的问题
@@ -645,32 +644,37 @@ __global__ void k_merge_writeback(const double* __restrict__ acc, int n,
                                   const int* __restrict__ keepMap,
                                   float* ox, float* oy, float* ovx, float* ovy, float* om,
                                   int* counter, int cap) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
+  typedef cub::BlockScan<int, SBLK> BS;
+  __shared__ typename BS::TempStorage tmp;
+  __shared__ int sbase;
+  int i = blockIdx.x * SBLK + threadIdx.x;
   int nP = cnt ? cnt[0] + cnt[1] : n;
   int nKeep = cnt ? cnt[5] : 0;
+  int emit = 0;
+  float fm = 0.f, fx = 0.f, fy = 0.f, fvx = 0.f, fvy = 0.f;
   if (i < nP) {
     // 参与合并的段: 只有质量 > 0 的根才是存活者
     const double* a = acc + 5 * (size_t)i;
     double mt = a[0];
-    if (mt <= 0) return;                    // 无质量 = 非根 (或被清过), 跳过
-    int k = atomicAdd(counter, 1);
-    if (k >= cap) return;
-    om[k] = (float)mt;
-    ox[k] = (float)(a[1] / mt);
-    oy[k] = (float)(a[2] / mt);
-    ovx[k] = (float)(a[3] / mt);
-    ovy[k] = (float)(a[4] / mt);
+    if (mt > 0.0) {
+      emit = 1;
+      fm = (float)mt;
+      fx = (float)(a[1] / mt); fy = (float)(a[2] / mt);
+      fvx = (float)(a[3] / mt); fvy = (float)(a[4] / mt);
+    }
   } else if (i < nP + nKeep) {
     // 保留段: 开关关时的轻天体, 原样保留
     int o = keepMap[i - nP];
-    int k = atomicAdd(counter, 1);
-    if (k >= cap) return;
-    om[k] = m[o];
-    ox[k] = x[o];
-    oy[k] = y[o];
-    ovx[k] = vx[o];
-    ovy[k] = vy[o];
+    emit = 1;
+    fm = m[o]; fx = x[o]; fy = y[o]; fvx = vx[o]; fvy = vy[o];
+  }
+  int excl = 0, agg = 0;
+  BS(tmp).ExclusiveSum(emit, excl, agg);
+  if (threadIdx.x == 0) sbase = atomicAdd(counter, agg);
+  __syncthreads();
+  if (emit) {
+    int k = sbase + excl;
+    if (k < cap) { om[k] = fm; ox[k] = fx; oy[k] = fy; ovx[k] = fvx; ovy[k] = fvy; }
   }
 }
 
@@ -936,10 +940,37 @@ __global__ void k_bbox_final(const unsigned* bb, DBox* box) {
   box->rootHalf = 0.55f * ext + 0.01f;
 }
 
-__global__ void k_pack_aos(float4* aos, const float* x, const float* y, const float* m, int n) {
+// 融合: pack_aos + morton key + iota order (原 3 个 kernel → 1, 少 2 次 launch/读)
+__global__ void k_pack_morton(float4* aos, uint32_t* keys, int* order,
+                              const float* __restrict__ x, const float* __restrict__ y,
+                              const float* __restrict__ m, int n, const DBox* box) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  aos[i] = make_float4(x[i], y[i], m[i], 0.f);
+  float xi = x[i], yi = y[i], mi = m[i];
+  aos[i] = make_float4(xi, yi, mi, 0.f);
+  float inv = 65535.0f / box->ext;
+  uint32_t u = (uint32_t)fminf(65535.0f, fmaxf(0.0f, (xi - box->xmin) * inv));
+  uint32_t v = (uint32_t)fminf(65535.0f, fmaxf(0.0f, (yi - box->ymin) * inv));
+  keys[i] = part1by1(u) | (part1by1(v) << 1);
+  order[i] = i;
+}
+// 融合: gather4 + init0 + root + levInfo[0] (原 3 kernel + 每次 H2D 拷贝 → 1 kernel)
+__global__ void k_gather_init(float4* sb, const float4* aos, const uint32_t* keysS,
+                              uint32_t* keysA, const int* orderS, int* idxA, int* parA, int n,
+                              const DBox* box, float4* nF, int2* nC, int2* levInfo) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    sb[i] = aos[orderS[i]];
+    keysA[i] = keysS[i];
+    idxA[i] = i;
+    parA[i] = 0;
+  }
+  if (i == 0) {
+    float rh = box->rootHalf;
+    if (n == 1) { float4 b = sb[0]; nF[0] = make_float4(b.z, b.x, b.y, rh); nC[0] = make_int2(0, -1); }
+    else        { nF[0] = make_float4(0.f, 0.f, 0.f, rh);       nC[0] = make_int2(0, 0); }
+    levInfo[0] = make_int2(0, 1);
+  }
 }
 __global__ void k_unscatter(float* ax, float* ay, const float* axS, const float* ayS,
                             const int* order, int n) {
@@ -955,21 +986,16 @@ void bh_accel(int n, float g, float eps2) {
   k_bbox_reset<<<1, 1>>>(T.bb);
   k_bbox<<<G, 256>>>(dPX, dPY, n, T.bb);
   k_bbox_final<<<1, 1>>>(T.bb, T.box);
-  k_pack_aos<<<G, 256>>>(T.aos, dPX, dPY, dMS, n);
-  k_morton<<<G, 256>>>(T.keys, T.aos, n, T.box);
-  k_iota<<<G, 256>>>(T.order, n);
+  k_pack_morton<<<G, 256>>>(T.aos, T.keys, T.order, dPX, dPY, dMS, n, T.box);
   size_t tmp = 0;
   cub::DeviceRadixSort::SortPairs(nullptr, tmp, T.keys, T.keysS, T.order, T.orderS, n);
   cub::DeviceRadixSort::SortPairs(scratch(tmp), tmp, T.keys, T.keysS, T.order, T.orderS, n);
-  k_gather4<<<G, 256>>>(T.sb, T.aos, T.orderS, n);
-  k_root<<<1, 1>>>(T.sb, n, T.box, T.nF, T.nC);
-  int2 lev0 = make_int2(0, 1);
-  CK(cudaMemcpy(T.levInfo, &lev0, 8, cudaMemcpyHostToDevice));
+  k_gather_init<<<G, 256>>>(T.sb, T.aos, T.keysS, T.keysA[0], T.orderS, T.idx, T.parA[0],
+                            n, T.box, T.nF, T.nC, T.levInfo);
 
   int lastLevel = 0;
   T.lastIdx = T.idx;
   if (n > 1) {
-    k_init0<<<G, 256>>>(T.keysS, T.keysA[0], T.idx, T.parA[0], n);
     int m = n, cur = 0;
     for (int L = 1; L <= D; L++) {
       int shift = 32 - 2 * L;
@@ -986,10 +1012,10 @@ void bh_accel(int n, float g, float eps2) {
                                 T.sb, T.nF, T.nC);
       lastLevel = L;
       if (isLast) break;
-      k_flags_compact<<<nb, SBLK>>>(T.rankL, T.btot, T.keysA[cur], T.rank, T.starts, shift, m);
+      k_flags_compact<<<nb, SBLK>>>(T.rankL, T.btot, T.keysA[cur], T.rank,
+                                    T.levInfo, T.rankL2, T.boffB, L, shift, m);
       k_block_off<<<1, 1024>>>(T.boffC, T.d_mActive, T.btot, nb);
-      k_scatter<<<nb, SBLK>>>(T.keysA[cur], T.idx, T.rankL, T.boffC, T.rank, T.starts,
-                              T.rankL2, T.boffB, T.levInfo, L, shift,
+      k_scatter<<<nb, SBLK>>>(T.keysA[cur], T.idx, T.rankL, T.boffC, T.rank,
                               T.keysA[cur ^ 1], T.idx2, T.parA[cur ^ 1], m);
       CK(cudaMemcpyAsync(T.h_mActive, T.d_mActive, 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpyAsync(T.h_lev, T.levInfo, sizeof(int2) * (D + 2), cudaMemcpyDeviceToHost));
@@ -1007,8 +1033,12 @@ void bh_accel(int n, float g, float eps2) {
   CK(cudaMemcpy(T.hostLevBase, T.levInfo, sizeof(int2) * (D + 2), cudaMemcpyDeviceToHost));
   T.hostNodes = (n <= 1) ? 1 : (T.hostLevBase[lastLevel].x + T.hostLevBase[lastLevel].y);
   for (int L = lastLevel - 1; L >= 0; L--) {
-    if (T.hostLevBase[L].y <= 0) continue;
-    k_aggregate<<<256, 256>>>(T.levInfo, L, T.nF, T.nC);
+    int nn = T.hostLevBase[L].y;
+    if (nn <= 0) continue;
+    int ag = (nn + 255) / 256;
+    if (ag < 1) ag = 1;
+    if (ag > 256) ag = 256;
+    k_aggregate<<<ag, 256>>>(T.levInfo, L, T.nF, T.nC);
   }
   int travGrid = std::min((n + 255) / 256, 160);
   k_bh_accel<<<travGrid, 256>>>(T.nF, T.nC, T.lastIdx, T.sb, T.dAXs, T.dAYs, n, g, eps2, 1.0f);
@@ -1055,11 +1085,16 @@ long long engine_max_bodies() {
 
 void init(int maxN) {
   g_maxN = maxN;
-  // 自适应树深: 天体越多, 结构形成后局部密度越高, 浅树的最深层叶子会爆炸
-  // (百万体星云实测: depth=8 后期单步 14ms→384ms 持续恶化; depth=12 平稳 17ms)。
-  // 每 16 倍粒子数加深一层; 环境变量 NBHDEPTH 仍可覆盖 (稠密核对时按需调深)。
-  int depth = 8;
-  while (depth < 16 && g_maxN > (65536 << (depth - 8))) depth++;
+  // 自适应树深: 天体越多, 结构形成后局部密度越高, 浅树最深层 multi-leaf 的逐体精确
+  // 两两求和会按叶子内粒子数线性膨胀 → 长时演化后期性能悬崖。
+  // 实测 (RTX 3050, 星云旋转盘长时演化):
+  //   50k: depth=8 后期 14.4ms → depth=9 6.1ms → depth=10 1.95ms
+  //   100k: depth=9 后期 4.5ms → depth=10 2.9ms
+  //   1M: depth=9 约 10s 演化时超过 120s 卡死 → depth=10/11 稳定
+  // 规则: 10 层起步 (≤1M), 每 4 倍粒子数再加深一层 (≤4M→11, ≤16M→12, 上限 16)。
+  // 环境变量 NBHDEPTH 仍可覆盖 (稠密核对时按需调深)。
+  int depth = 10;
+  while (depth < 16 && g_maxN > (1048576LL << (2 * (depth - 10)))) depth++;
   T.maxDepth = depth;
   if (const char* d = getenv("NBHDEPTH")) {
     int v = atoi(d);
@@ -1083,7 +1118,7 @@ void shutdown() {
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
 }
 
-void clear() { g_n = 0; }
+void clear() { g_n = 0; g_heavyCount = 0; }
 
 int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
                const float* m, int count) {
@@ -1094,6 +1129,7 @@ int add_bodies(const float* x, const float* y, const float* vx, const float* vy,
   CK(cudaMemcpy(dVX + g_n, vx, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dVY + g_n, vy, room * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS + g_n, m, room * 4, cudaMemcpyHostToDevice));
+  for (int i = 0; i < room; i++) if (m[i] >= LIGHT_MASS) g_heavyCount++;
   g_n += room;
   return room;
 }
@@ -1125,6 +1161,9 @@ void remove_outside(float bound) {
 // 与 remove_outside 同样用双缓冲写回 —— 原地紧凑会覆盖别的线程尚未读取的槽位。
 void merge() {
   if (g_n < 2) return;
+  // 轻合并关时, 重天体 < 2 则不存在任何可合并对 (轻天体不参与, 单重天体也无对手):
+  // 星云/宇宙等全轻粒子场景直接跳过整条 7~10 kernel + D2H 同步流水。
+  if (!g_lightMerge && g_heavyCount < 2) return;
   static bool s_profInit = false;
   if (!s_profInit) { g_merge_prof = getenv("DBG_PROF") != nullptr; s_profInit = true; }
   g_merge_np = 0;
@@ -1160,18 +1199,20 @@ void merge() {
     k_fill_int<<<G, 256>>>(d_alive, 1, g_n);
     k_fill_int<<<G, 256>>>(d_owner, -1, g_n);
     CK(cudaMemset(d_acc, 0, (size_t)g_n * 5 * sizeof(double)));
-    CK(cudaMemset(d_cnt + 4, 0, 4));
+    CK(cudaMemset(d_cnt + 4, 0, 12));   // [4]=存活计数 [5]=保留计数(未用) [6]=重天体计数
     k_merge_claim_fast<<<G, 256>>>(dPX, dPY, dMS, g_n, lm, d_owner, d_alive, g_rho);
     k_merge_resolve<<<G, 256>>>(d_owner, g_n, nullptr);
     k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, nullptr, nullptr, d_owner, d_acc);
     k_merge_writeback<<<G, 256>>>(d_acc, g_n, nullptr, dPX, dPY, dVX, dVY, dMS,
                                   nullptr, dPX2, dPY2, dVX2, dVY2, dMS2,
                                   d_cnt + 4, g_maxN);
-    int nh = 0;
-    CK(cudaMemcpy(&nh, d_cnt + 4, 4, cudaMemcpyDeviceToHost));
+    k_count_heavy<<<G, 256>>>(dMS2, d_cnt + 4, d_cnt + 6);
+    int out[3] = {0, 0, 0};
+    CK(cudaMemcpy(out, d_cnt + 4, 12, cudaMemcpyDeviceToHost));
     std::swap(dPX, dPX2); std::swap(dPY, dPY2);
     std::swap(dVX, dVX2); std::swap(dVY, dVY2); std::swap(dMS, dMS2);
-    g_n = nh;
+    g_n = out[0];
+    g_heavyCount = out[2];
     return;
   }
 
@@ -1211,16 +1252,19 @@ void merge() {
   MERGE_LAP("resolve");
   k_merge_scatter<<<G, 256>>>(dPX, dPY, dVX, dVY, dMS, g_n, d_cnt, d_map, d_owner, d_acc);
   MERGE_LAP("scatter");
+  CK(cudaMemset(d_cnt + 6, 0, 4));   // d_cnt[6] = 重天体计数
   k_merge_writeback<<<G, 256>>>(d_acc, g_n, d_cnt, dPX, dPY, dVX, dVY, dMS,
                                 d_keep, dPX2, dPY2, dVX2, dVY2, dMS2,
                                 d_cnt + 4, g_maxN);
   MERGE_LAP("writeback");
-  int nh = 0;
-  CK(cudaMemcpy(&nh, d_cnt + 4, 4, cudaMemcpyDeviceToHost));
+  k_count_heavy<<<G, 256>>>(dMS2, d_cnt + 4, d_cnt + 6);
+  int out[3] = {0, 0, 0};
+  CK(cudaMemcpy(out, d_cnt + 4, 12, cudaMemcpyDeviceToHost));
   MERGE_LAP("tail");
   std::swap(dPX, dPX2); std::swap(dPY, dPY2);
   std::swap(dVX, dVX2); std::swap(dVY, dVY2); std::swap(dMS, dMS2);
-  g_n = nh;
+  g_n = out[0];
+  g_heavyCount = out[2];
   if (g_merge_prof) {
     static int c = 0;
     if (++c % 20 == 1) {
@@ -1299,6 +1343,8 @@ int load_state(FILE* fp) {
   CK(cudaMemcpy(dVX, vxs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
   CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  g_heavyCount = 0;
+  for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
   g_days_hint = days;
   return days;

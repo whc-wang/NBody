@@ -50,11 +50,11 @@ cd qt
 存档示例（二进制可管道串联）：
 
 ```bash
-./nbodyqt --no-window --preset 3 --nebula 100000 --save 30        # 跑 30s 存档后退出
-./nbodyqt --no-window --load-from nbody.save --save 5             # 读档续跑 5s 再存
+./nbodyqt --no-window --preset 3 --nebula 100000 --save 30        # 跑 30s 存档后退出 (~/saves/nbody.save)
+./nbodyqt --no-window --load-from ~/saves/nbody.save --save 5     # 读档续跑 5s 再存
 ./nbodyqt --no-window --load-from a.save --stdout 2>/dev/null | \
   ./nbodyqt --no-window --load-from --save 1                      # 管道转换/验证
-./nbodyqt --no-window --loop-save 10                              # 每 10s 自动存档
+./nbodyqt --no-window --loop-save 10                              # 每 10s 自动存档到 ~/saves/
 ```
 
 每次保存输出一行日志：`SAVE <路径> ok n=<天体数> days=<模拟天数> bytes=<字节>`（stderr）。
@@ -80,16 +80,58 @@ main.js          WebGL2 渲染 + 交互 (Web 版)
 gpu/bench.cu     独立 CUDA 基准
 ```
 
-### 性能要点（Qt 版实测，RTX 3050）
+### 性能要点（Qt 版实测，RTX 3050，2026-12-19 优化后）
 
-| 粒子数 | FPS | 物理+上传 |
-|---|---|---|
-| 50k | 201 | 4.6 ms |
-| 100k | 164 | 5.7 ms |
-| 200k | 110 | 8.7 ms |
-| 500k | 86 | 11.0 ms |
+星云预设（全轻粒子、总质量 280、旋转气体盘）长时演化，物理+自动限速（不含渲染/上传），
+每"帧"=1/60s 模拟时间、2 子步；avg=全程均值，late20%=最后 20% 帧均值（反映结构形成后期）：
 
+| 粒子数 | 演化帧数 | avg ms/帧 | late20% ms/帧 | 等效 FPS |
+|---|---|---|---|---|
+| 1k | 1200 | 0.21 | 0.17 | 4769 |
+| 10k | 1200 | 1.10 | 1.24 | 913 |
+| 50k | 900 | 2.13 | 3.27 | 469 |
+| 100k | 600 | 2.96 | 3.35 | 338 |
+| 200k | 400 | 5.26 | 5.63 | 190 |
+| 500k | 300 | 12.53 | 13.37 | 80 |
+| 1M | 200 | 24.04 | 25.13 | 42 |
+| 2M | 100 | 49.82 | 50.55 | 20 |
+| 5M | 40 | 133.98 | 129.80 | 7.5 |
+| 10M | 20 | 272.37 | 268.70 | 3.7 |
+
+相对优化前基线（同样的长时帧数，10k~10M）：平均 1.2×~5.1× 提速；后期（late20%）最高 5.7×。
 瓶颈在物理侧（占 90%+）；纯渲染可达 560+ FPS。光晕四边形随粒子数自动降档（quad 8→4）。
+
+### 算法缺陷分析与 2026-12-19 优化
+
+**发现并修复的正确性缺陷**
+
+- `k_direct`（N ≤ 6000 直和）末块部分线程提前 `return` 后又进入 `__syncthreads()`，且共享
+  tile 中退出线程负责的槽位从未填充 → 读到 NaN/残留，随机把整批天体清空（N 非 256 倍数时）。
+  改为全体线程参与 barrier、仅用 `active` 控制读写。
+
+**算力 / 带宽瓶颈（nsys 实测，100k / 1M 星云）**
+
+- 优化前 100k：BH 建树占 kernel 时间 ~50%+（每层 9 个 kernel + 3 次全局扫描 + 每层 2 次 D2H
+  同步，共 108 次 launch/步）；`k_bh_accel` 仅 ~14%。典型大 kernel（`k_scatter`、`k_starts`、
+  `k_make_link`）在 1M 时已达 ~100–150 GB/s，接近 RTX 3050 带宽上限（~168 GB/s），属于
+  O(N·D) 多趟显存流量受限；小 N 则受 launch/同步延迟限制。
+- 合并流水每子步前后各调用一次 `merge()`；星云/宇宙等全轻粒子场景开关关闭时 `g_heavyCount<2`，
+  改动前仍执行 7~10 个 kernel + D2H 同步（含 40B/体清零与整表拷贝），纯浪费。
+- 合并写回、`remove_outside` 对每个天体一次全局 `atomicAdd` 竞争；已改为块内 CUB `BlockScan`
+  前缀 + 每块一次原子预留。
+- 长时演化后期性能悬崖：浅树（如 50k 用 depth=8）在结构形成后最深层 multi-leaf 聚集大量
+  粒子，逐体精确两两求和使单帧退化 ~5×；提高最浅树深至 10 后消除。
+
+**内核融合与访存优化（同一树深下保持结果一致，已用排序逐体比对验证 0 误差）**
+
+- `pack_aos + morton + iota` → 单 kernel `k_pack_morton`；`gather + init0 + root + levInfo[0]`
+  → 单 kernel `k_gather_init`（去掉每步一次 H2D 拷贝）。
+- `k_flags_compact` 不再随机读 `starts`：用相邻 key 前缀相等判多体组，并把父节点号预写入
+  `rank[i]`；`k_scatter` 退化为纯流式拷贝，去掉逐元素随机查表。删除 kernel 内调试 `printf`。
+- `k_merge_writeback` / `k_remove_outside` 全局原子改块级前缀扫描；重天体数由设备端
+  `k_count_heavy` 维护，`merge()` 在无重天体时 O(1) 跳过。
+- `k_aggregate` 按层节点数动态网格；自适应树深改为 `10 起步，每 4× 粒子数 +1`（≤1M→10，
+  ≤4M→11，≤16M→12，上限 16；`NBHDEPTH` 可覆盖）。
 
 ### 踩坑记录（摘自开发过程）
 
