@@ -1238,15 +1238,18 @@ void merge_once() { merge(); }
 // 布局 (小端): "NBSV" | int32 版本=1 | int32 天数 | n × 5 × float32 (x,y,vx,vy,m)
 // 天数由主机侧维护, 经 days_hint 传入以便存档记录
 static int g_days_hint = 0;
+static long long g_lastSaveBytes = 0;
 void sim_set_days(int d) { g_days_hint = d; }
+long long last_save_bytes() { return g_lastSaveBytes; }
 
 int save_state(FILE* fp) {
+  g_lastSaveBytes = 0;
   char magic[4] = {'N', 'B', 'S', 'V'};
   int ver = 1, days = g_days_hint;
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
-  if (g_n == 0) return 0;
+  if (g_n == 0) { g_lastSaveBytes = 12; return 0; }
   std::vector<float> buf((size_t)g_n * 5);
   // 逐数组取回再交织, 避免设备端拼装
   std::vector<float> xs(g_n), ys(g_n), vxs(g_n), vys(g_n), ms(g_n);
@@ -1261,6 +1264,7 @@ int save_state(FILE* fp) {
     buf[5 * i + 4] = ms[i];
   }
   if (fwrite(buf.data(), 4, (size_t)g_n * 5, fp) != (size_t)g_n * 5) return -1;
+  g_lastSaveBytes = 12 + (long long)g_n * 20;
   return days;
 }
 

@@ -60,6 +60,8 @@ float rho();
 void sim_set_days(int days);   // 主机侧把模拟天数喂给存档层
 int save_state(FILE* fp);
 int load_state(FILE* fp);
+// 最近一次 save_state 实际写出的字节数 (含 12 字节头; 失败为 0), 供存档日志/历史记录使用
+long long last_save_bytes();
 
 // 测试钩子: 单独跑一次碰撞合并, 并把状态拷回主机做数值核对
 void merge_once();

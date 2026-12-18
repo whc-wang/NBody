@@ -112,9 +112,9 @@ static QListWidget* g_histList = nullptr;  // 左侧底部历史列表 (按最�
 static void refreshHistList();
 static void saveHistoryToDisk();
 static void loadHistoryFromDisk();
-// GUI 存档目录: 放在可执行文件旁的 saves/ (与启动 cwd 无关, 保证重启后仍能找到)
+// GUI 存档目录: 统一放在 ~/saves/ (与可执行文件位置和启动 cwd 无关)
 static QString savesDir() {
-  QString d = QCoreApplication::applicationDirPath() + "/saves";
+  QString d = QDir::homePath() + "/saves";
   QDir().mkpath(d);
   return d;
 }
@@ -1045,17 +1045,20 @@ static void do_save(const char* path, bool fromUi = false) {
     // 二进制走 stdout; 日志行走 stderr, 避免污染数据流
     int days = sim::save_state(stdout);
     fflush(stdout);
+    long bytes = days >= 0 ? (long)sim::last_save_bytes() : 0L;
     fprintf(stderr, "SAVE stdout %s n=%d days=%d bytes=%ld\n", days >= 0 ? "ok" : "FAILED",
-            sim::count(), (int)lround(g_simDays), days >= 0 ? (long)(12 + (long)sim::count() * 20) : 0L);
+            sim::count(), (int)lround(g_simDays), bytes);
     fflush(stderr);
     return;
   }
-  const char* p = (path && *path) ? path : "nbody.save";
+  QString defPath = savesDir() + "/nbody.save";
+  QByteArray pbuf = (path && *path) ? QByteArray(path) : defPath.toUtf8();
+  const char* p = pbuf.constData();
   FILE* fp = fopen(p, "wb");
   if (!fp) { fprintf(stderr, "SAVE %s FAILED (cannot open)\n", p); fflush(stderr); return; }
   int days = sim::save_state(fp);
+  long bytes = days >= 0 ? (long)sim::last_save_bytes() : 0L;
   fclose(fp);
-  long bytes = days >= 0 ? (12 + (long)sim::count() * 20) : 0;
   fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, days >= 0 ? "ok" : "FAILED",
           sim::count(), (int)lround(g_simDays), bytes);
   fflush(stderr);
@@ -1080,7 +1083,7 @@ static void print_help() {
     "\n窗口:\n"
     "  --no-window           无窗口模式 (只跑物理, 配合 --save/--loop-save 脚本化)\n"
     "\n存档 (二进制 NBSV 格式):\n"
-    "  --save t              t 秒后自动保存到 nbody.save; 无窗口时保存后退出\n"
+    "  --save t              t 秒后自动保存到 ~/saves/nbody.save; 无窗口时保存后退出\n"
     "  --loop-save t         每隔 t 秒自动保存一次\n"
     "  --stdout              把存档内容打印到 stdout 而非写文件\n"
     "  --load-from [file]    从 file 读档; 未指定文件时从 stdin 读\n"
