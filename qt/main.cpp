@@ -1062,7 +1062,7 @@ static void do_save(const char* path, bool fromUi = false) {
   fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, days >= 0 ? "ok" : "FAILED",
           sim::count(), (int)lround(g_simDays), bytes);
   fflush(stderr);
-  if (days >= 0) recordSave(QString::fromUtf8(p), bytes, sim::count());   // 功能4: 记入历史
+  if (days >= 0 && !g_nowindow) recordSave(QString::fromUtf8(p), bytes, sim::count());   // 仅 GUI 记入历史 (CLI 不污染)
 }
 
 // 从已打开的流读档; srcDesc 仅用于日志
