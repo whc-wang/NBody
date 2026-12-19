@@ -31,11 +31,19 @@ function compile(type, src) {
 }
 function program(vs, fs) {
   const p = gl.createProgram();
-  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
-  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  const vsh = compile(gl.VERTEX_SHADER, vs);
+  const fsh = compile(gl.FRAGMENT_SHADER, fs);
+  gl.attachShader(p, vsh);
+  gl.attachShader(p, fsh);
   gl.linkProgram(p);
-  if (!gl.getProgramParameter(p, gl.LINK_STATUS))
-    throw new Error(gl.getProgramInfoLog(p));
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p);
+    gl.deleteProgram(p); gl.deleteShader(vsh); gl.deleteShader(fsh);
+    throw new Error(log);
+  }
+  // 链接后 shader 对象可立即释放 (避免重复加载/上下文丢失前泄漏)
+  gl.deleteShader(vsh);
+  gl.deleteShader(fsh);
   return p;
 }
 
@@ -143,6 +151,10 @@ function ensureTargets(w, h) {
     const fb = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    // resize 重建后清空, 避免未初始化内容形成脏画面
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
     return { tex, fb };
   };
   ({ tex: texA, fb: fbA } = mk());
@@ -180,8 +192,9 @@ gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
 let W = null;          // wasm 导出
 let px, py, ms, pb;    // 内存视图
 async function loadWasm() {
-  const { instance } = await WebAssembly.instantiateStreaming(
-    fetch('wasm/nbody.wasm'));
+  const res = await fetch('wasm/nbody.wasm');
+  if (!res.ok) throw new Error(`HTTP ${res.status} 加载 wasm/nbody.wasm 失败`);
+  const { instance } = await WebAssembly.instantiateStreaming(res);
   const e = instance.exports;
   const mem = e.memory.buffer;
   W = e;
@@ -386,14 +399,26 @@ function spawnCloud(d) {
 canvas.addEventListener('pointerdown', e => {
   const w = toWorld(e);
   if (e.button === 2 || e.shiftKey) {
-    drag = { mode: 'cloud', cx: w.x, cy: w.y, r: 0 };     // 右键/Shift = 星云团
+    drag = { mode: 'cloud', cx: w.x, cy: w.y, r: 0, pointerId: e.pointerId };     // 右键/Shift = 星云团
   } else if (e.button === 0) {
-    drag = { mode: 'aim', x0: w.x, y0: w.y, x1: w.x, y1: w.y };
+    drag = { mode: 'aim', x0: w.x, y0: w.y, x1: w.x, y1: w.y, pointerId: e.pointerId };
   } else return;
   try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* 合成事件等无活动指针时忽略 */ }
 });
+// 预览是 CPU 全遍历 (480 步×N), 不能每个 pointermove 都同步跑; 30ms 节流
+let previewTimer = 0;
+function scheduleAimPreview() {
+  if (previewTimer) return;
+  previewTimer = setTimeout(() => {
+    previewTimer = 0;
+    if (!drag || drag.mode !== 'aim') return;
+    const vx = (drag.x1 - drag.x0) * VSCALE;
+    const vy = (drag.y1 - drag.y0) * VSCALE;
+    previewCount = W.preview(drag.x0, drag.y0, vx, vy, curMass(), 1 / 60, 480, S.G, S.eps);
+  }, 30);
+}
 canvas.addEventListener('pointermove', e => {
-  if (!drag) return;
+  if (!drag || (drag.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
   const w = toWorld(e);
   tip.style.display = 'block';
   tip.style.left = e.clientX + 'px';
@@ -402,7 +427,7 @@ canvas.addEventListener('pointermove', e => {
     drag.x1 = w.x; drag.y1 = w.y;
     const vx = (drag.x1 - drag.x0) * VSCALE;
     const vy = (drag.y1 - drag.y0) * VSCALE;
-    previewCount = W.preview(drag.x0, drag.y0, vx, vy, curMass(), 1 / 60, 480, S.G);
+    scheduleAimPreview();
     tip.textContent = `初速度 ${Math.hypot(vx, vy).toFixed(2)}　质量 ${fmtMass(curMass())}`;
   } else {
     drag.r = Math.hypot(w.x - drag.cx, w.y - drag.cy);
@@ -413,7 +438,8 @@ canvas.addEventListener('pointermove', e => {
   }
 });
 canvas.addEventListener('pointerup', e => {
-  if (!drag) return;
+  if (!drag || (drag.pointerId !== undefined && e.pointerId !== drag.pointerId)) return;
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
   if (drag.mode === 'aim') {
     const vx = (drag.x1 - drag.x0) * VSCALE;
     const vy = (drag.y1 - drag.y0) * VSCALE;
@@ -426,8 +452,19 @@ canvas.addEventListener('pointerup', e => {
   drag = null;
   tip.style.display = 'none';
 });
-canvas.addEventListener('pointercancel', () => { drag = null; previewCount = 0; tip.style.display = 'none'; });
+canvas.addEventListener('pointercancel', e => {
+  if (drag && drag.pointerId !== undefined && e.pointerId !== drag.pointerId) return;
+  if (previewTimer) { clearTimeout(previewTimer); previewTimer = 0; }
+  drag = null; previewCount = 0; tip.style.display = 'none';
+});
 canvas.addEventListener('contextmenu', e => e.preventDefault());
+// 上下文丢失/恢复: 防止静默挂死, 恢复后重建 GL 资源
+canvas.addEventListener('webglcontextlost', e => {
+  e.preventDefault();
+  S.paused = true;
+  toast('WebGL 上下文丢失，正在等待恢复…');
+});
+canvas.addEventListener('webglcontextrestored', () => { location.reload(); });
 
 /* ================= 渲染 ================= */
 
@@ -544,7 +581,7 @@ function frame(now) {
     const sub = Math.min(n0 > 1500 ? 4 : 32, Math.max(1, Math.round(total * rate)));
     const dt = total / sub;
     for (let s = 0; s < sub; s++) W.step(dt, S.G, S.eps);
-    W.remove_outside(Math.max(S.bound, Math.min(25 / S.zoom, 150)));
+    W.remove_outside(S.bound);   // 不再用缩放联动放大边界 (会把星云 bound=8 变成 25 悄悄删粒子)
   }
 
   // ---- 绘制 (ping-pong FBO) ----

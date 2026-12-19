@@ -1,7 +1,7 @@
 # 构建产物
 /qt/nbodyqt
 /qt/nbodyqt-test
-/gpu/bench
+/qt/nbody_bench
 /wasm/*.wasm
 /qt/*.o
 /qt/moc_*.cpp

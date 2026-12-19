@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # 纯渲染对照 (物理冻结, 天体数/位置完全一致)。用法: render_matrix2.sh [N] [secs]
-cd /home/wang/AI/nbody-demo/qt || exit 1
+# 不再硬编码开发机路径: 默认切到脚本所在目录 (可用 QT_DIR 覆盖)
+QT_DIR=${QT_DIR:-$(cd "$(dirname "$0")" && pwd)}
+cd "$QT_DIR" || exit 1
 N=${1:-100000}; SECS=${2:-4}
 LOG=/tmp/qt_render_$N.log
 

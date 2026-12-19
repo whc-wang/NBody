@@ -10,9 +10,10 @@
 
 use core::panic::PanicInfo;
 
+// WASM 中 panic 用 unreachable trap 终止 (浏览器抛 RuntimeError), 而不是静默死循环挂起
 #[panic_handler]
 fn ph(_info: &PanicInfo) -> ! {
-    loop {}
+    unsafe { core::arch::wasm32::unreachable() }
 }
 
 const CAP: usize = 8192; // 最大天体数
@@ -27,7 +28,7 @@ const DIRECT_LIMIT: usize = 64; // 少于该数用精确 O(N²), 否则用 Barne
 // 插入顺序按 Morton(Z 序)排序 → 节点按空间相邻分配 → 遍历缓存命中率高。
 const NODE_CAP: usize = 32768;
 const MAX_DEPTH: u32 = 20;
-const THETA2: f32 = 1.0; // theta = 1.3 (平方比较, 气体场景精度足够)
+const THETA2: f32 = 1.0; // theta = 1.0 (平方比较; 与 Qt 版一致)
 const LIGHT_MASS: f32 = 2.0;   // 轻粒子阈值 (不合并, 气体行为)
 const TSTRIDE: usize = 8;
 
@@ -143,7 +144,7 @@ pub extern "C" fn add_body(x: f32, y: f32, vx: f32, vy: f32, m: f32) -> i32 {
         PY[i] = y;
         VX[i] = vx;
         VY[i] = vy;
-        MS[i] = if m < 0.01 { 0.01 } else { m };
+        MS[i] = m;   // 与 Qt 版 add_bodies 一致, 不做静默质量钳制
         i as i32
     }
 }
@@ -344,12 +345,26 @@ unsafe fn insert_body(i: usize) {
                 let nj = TNEXT[ju];
                 TNEXT[ju] = -1;
                 let qj = quadrant(node, PX[ju], PY[ju]);
-                let cj = make_child(node, qj);
+                // 同一象限可能有多个旧天体: 复用已创建的子节点并累加质量/质心/链,
+                // 否则 make_child 会覆盖父槽位, 使先前子节点成为孤儿 (父质量仍计入但遍历不可达)。
+                let slot = b + 4 + qj;
+                let old_child = NT[slot] as i32;
+                let cj = if old_child == 0 { make_child(node, qj) } else { (old_child - 1) as usize };
                 let cb = cj * TSTRIDE;
-                NT[cb] = MS[ju];
-                NT[cb + 1] = PX[ju] * MS[ju];
-                NT[cb + 2] = PY[ju] * MS[ju];
-                NT[cb + 4] = -(j as f32 + 1.0);
+                let cur_head = NT[cb + 4] as i32;
+                if cur_head == 0 {
+                    NT[cb] = MS[ju];
+                    NT[cb + 1] = PX[ju] * MS[ju];
+                    NT[cb + 2] = PY[ju] * MS[ju];
+                    NT[cb + 4] = -(j as f32 + 1.0);
+                } else {
+                    // 子节点已是占用叶: 把 j 压入叶链并累计质量/质心
+                    TNEXT[ju] = -cur_head - 1;
+                    NT[cb] += MS[ju];
+                    NT[cb + 1] += PX[ju] * MS[ju];
+                    NT[cb + 2] += PY[ju] * MS[ju];
+                    NT[cb + 4] = -(j as f32 + 1.0);
+                }
                 j = nj;
             }
             // 继续 loop: i 沿内部节点路径下降 (空叶分支会累计 i 到子节点)
@@ -601,6 +616,7 @@ pub extern "C" fn preview(
     dt: f32,
     steps: u32,
     g: f32,
+    eps: f32,
 ) -> u32 {
     unsafe {
         let n = N;
@@ -608,7 +624,8 @@ pub extern "C" fn preview(
         if n == 0 {
             return 0;
         }
-        let e2 = 0.03 * 0.03;
+        // 与实际 step() 使用同一软化长度 (此前硬编码 0.03 导致八字/星云预览偏离)
+        let e2 = eps * eps;
         let mut x = x0;
         let mut y = y0;
         let mut vx = vx0;

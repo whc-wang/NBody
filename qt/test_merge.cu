@@ -110,22 +110,41 @@ int main() {
     bool ok_n = (n1 == (int)ref.size());
     bool ok_m = std::fabs(mg - mt_in) < 1e-3;          // 总质量守恒
     bool ok_ref = (std::fabs(mg - mt_out) < 1e-3);     // 与参考解一致
-    // 逐体对照 (排序后比质量与位置)
-    std::vector<double> a(gn), b2(ref.size());
-    for (int i = 0; i < gn; i++) a[i] = gm[i];
-    for (size_t i = 0; i < ref.size(); i++) b2[i] = ref[i].m;
-    std::sort(a.begin(), a.end()); std::sort(b2.begin(), b2.end());
-    bool ok_sort = a.size() == b2.size();
-    for (size_t i = 0; ok_sort && i < a.size(); i++)
-      if (std::fabs(a[i] - b2[i]) > 1e-3) ok_sort = false;
+    // 动量守恒 (合并动量按质量加权, 总动量应保持)
+    double pi_x = 0, pi_y = 0, pf_x = 0, pf_y = 0;
+    for (auto& b : c.bodies) { pi_x += (double)b.m * b.vx; pi_y += (double)b.m * b.vy; }
+    for (int i = 0; i < gn; i++) { pf_x += (double)gm[i] * gvx[i]; pf_y += (double)gm[i] * gvy[i]; }
+    double pmom = std::max(1.0, std::hypot(pi_x, pi_y));
+    bool ok_mom = std::hypot(pf_x - pi_x, pf_y - pi_y) <= 1e-3 * pmom;
+    // 逐体对照 (排序后比较 质量/位置/速度 全部字段, 不只是质量)
+    struct Rec { float x, y, vx, vy, m; };
+    std::vector<Rec> ga(gn), rb(ref.size());
+    for (int i = 0; i < gn; i++) ga[i] = {gx[i], gy[i], gvx[i], gvy[i], gm[i]};
+    for (size_t i = 0; i < ref.size(); i++)
+      rb[i] = {(float)ref[i].x, (float)ref[i].y, (float)ref[i].vx, (float)ref[i].vy, (float)ref[i].m};
+    auto cmpRec = [](const Rec& a, const Rec& b) {
+      if (a.m != b.m) return a.m < b.m;
+      if (a.x != b.x) return a.x < b.x;
+      if (a.y != b.y) return a.y < b.y;
+      if (a.vx != b.vx) return a.vx < b.vx;
+      return a.vy < b.vy;
+    };
+    std::sort(ga.begin(), ga.end(), cmpRec);
+    std::sort(rb.begin(), rb.end(), cmpRec);
+    bool ok_sort = ga.size() == rb.size();
+    auto close = [](float u, float v) { return std::fabs(u - v) <= 1e-2f * std::max(1.f, std::fmax(std::fabs(u), std::fabs(v))); };
+    for (size_t i = 0; ok_sort && i < ga.size(); i++)
+      if (!close(ga[i].m, rb[i].m) || !close(ga[i].x, rb[i].x) || !close(ga[i].y, rb[i].y) ||
+          !close(ga[i].vx, rb[i].vx) || !close(ga[i].vy, rb[i].vy)) ok_sort = false;
 
-    bool pass = ok_n && ok_m && ok_ref && ok_sort;
+    bool pass = ok_n && ok_m && ok_ref && ok_sort && ok_mom;
     if (!pass) fails++;
     std::string why;
     if (!ok_n) why += " [数量]";
     if (!ok_m) why += " [守恒]";
     if (!ok_ref) why += " [参考]";
     if (!ok_sort) why += " [逐体]";
+    if (!ok_mom) why += " [动量]";
     printf("%-22s %s  n:%d→%d (参考 %zu)  质量 %.3f→%.3f (参考 %.3f)%s\n",
            c.name, pass ? "PASS" : "FAIL", n0, n1, ref.size(), mt_in, mg, mt_out,
            why.c_str());

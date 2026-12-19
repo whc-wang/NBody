@@ -49,18 +49,15 @@
 #include "sim.h"
 #include <csignal>
 #include <cstdlib>
-#include <execinfo.h>
 
 // ---- 调试: 崩溃定位 ----
-// 段错误时打印回溯与最后到达的阶段标记, 便于定位启动期崩溃
+// 段错误时仅使用 async-signal-safe 的 write/_exit, 不在信号处理器里 fprintf/backtrace
 static const char* g_phase = "start";
 static void dbg_phase(const char* p) { g_phase = p; fprintf(stderr, "[phase] %s\n", p); fflush(stderr); }
 static void dbg_crash(int sig) {
-  fprintf(stderr, "\n*** SIG=%d at phase=%s ***\n", sig, g_phase);
-  void* bt[64];
-  int n = backtrace(bt, 64);
-  backtrace_symbols_fd(bt, n, STDERR_FILENO);
-  fflush(stderr);
+  const char msg[] = "[crash] fatal signal received\n";
+  ssize_t r = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+  (void)r;
   _exit(128 + sig);
 }
 static void dbg_install() {
@@ -590,6 +587,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
   StageTiming timing;
   void applyPreset(int which);
   void placeAtom(int Z, int N, int Q, bool anti);   // 放置核/离子 (核子级)
+  void advancePhysics(double dt);   // 单帧物理推进 (窗口 paintGL 与无窗口定时器共用)
   void resetStats() { timing = StageTiming(); }
   bool useInterop() const { return interop; }
   float effQuad = 8.f;
@@ -680,8 +678,7 @@ class GLView : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
 static GLView* g_view = nullptr;
 static QLabel* g_stats = nullptr;
 static int g_frameCount = 0;
-static double g_fpsAccum = 0;
-static double g_physAccum = 0;
+
 static int64_t g_benchStartNs = 0;
 
 GLuint GLView::compileShader(GLenum t, const char* src) {
@@ -837,8 +834,10 @@ void GLView::initializeGL() {
 
   // 基准模式计时查询
   if (g_bench) {
-    glGenQueries(4, &sFade.q);
-    sBody.q = sFade.q + 1; sLine.q = sFade.q + 2; sAll.q = sFade.q + 3;
+    // 不能把 4 个 query 写进 &sFade.q (QSlot 非连续数组, 会覆盖 on/pending/sum 字段)
+    GLuint qs[4] = {0, 0, 0, 0};
+    glGenQueries(4, qs);
+    sFade.q = qs[0]; sBody.q = qs[1]; sLine.q = qs[2]; sAll.q = qs[3];
     sFade.on = sBody.on = sLine.on = sAll.on = true;
   }
 
@@ -850,7 +849,29 @@ void GLView::initializeGL() {
 
 void GLView::releaseGL() {
   if (cudaRes) { if (interop) sim::gl_unregister(cudaRes); cudaRes = nullptr; }
+  // 释放全部 GL 对象, 避免析构泄漏
+  if (fadeProg) { glDeleteProgram(fadeProg); fadeProg = 0; }
+  if (bodyProg) { glDeleteProgram(bodyProg); bodyProg = 0; }
+  if (bodyTexProg) { glDeleteProgram(bodyTexProg); bodyTexProg = 0; }
+  if (lineProg) { glDeleteProgram(lineProg); lineProg = 0; }
+  if (vboRender) { glDeleteBuffers(1, &vboRender); vboRender = 0; }
+  if (latticeProg) { glDeleteProgram(latticeProg); latticeProg = 0; }
+  if (vaoLat) { glDeleteVertexArrays(1, &vaoLat); vaoLat = 0; }
+  if (vboLat) { glDeleteBuffers(1, &vboLat); vboLat = 0; }
   if (vboKind) { glDeleteBuffers(1, &vboKind); vboKind = 0; }
+  if (vboLine) { glDeleteBuffers(1, &vboLine); vboLine = 0; }
+  if (vaoQuad) { glDeleteVertexArrays(1, &vaoQuad); vaoQuad = 0; }
+  if (vaoBody) { glDeleteVertexArrays(1, &vaoBody); vaoBody = 0; }
+  if (vaoLine) { glDeleteVertexArrays(1, &vaoLine); vaoLine = 0; }
+  if (spriteTex) { glDeleteTextures(1, &spriteTex); spriteTex = 0; }
+  for (int i = 0; i < 2; i++) {
+    if (tex[i]) { glDeleteTextures(1, &tex[i]); tex[i] = 0; }
+    if (fbo[i]) { glDeleteFramebuffers(1, &fbo[i]); fbo[i] = 0; }
+  }
+  for (GLuint q : {sFade.q, sBody.q, sLine.q, sAll.q}) if (q) glDeleteQueries(1, &q);
+  sFade.q = sBody.q = sLine.q = sAll.q = 0;
+  tw = th = 0;
+  interop = false;
 }
 
 void GLView::ensureTargets(int w, int h) {
@@ -871,6 +892,10 @@ void GLView::ensureTargets(int w, int h) {
     glGenFramebuffers(1, &fbo[i]);
     glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+    // 新 FBO 内容未定义 (resize 后可能花屏/脏画面): 清零
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClear(GL_COLOR_BUFFER_BIT);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
@@ -1221,7 +1246,7 @@ void GLView::mouseMoveEvent(QMouseEvent* e) {
   float wx, wy; toWorld(e->localPos(), &wx, &wy);
   if (dragMode == 1) {
     dx1 = wx; dy1 = wy;
-    previewN = sim::preview(dx0, dy0, (dx1 - dx0) * 2.f, (dy1 - dy0) * 2.f, 1.f / 60.f, 480, P->g);
+    previewN = sim::preview(dx0, dy0, (dx1 - dx0) * 2.f, (dy1 - dy0) * 2.f, 1.f / 60.f, 480, P->g, P->eps);
   } else if (dragMode == 2) {
     dr = hypotf(wx - dcx, wy - dcy);
   } else if (dragMode == 4) {
@@ -1484,7 +1509,32 @@ void GLView::paintLattice() {
   }
 }
 
+void GLView::advancePhysics(double dt) {
+  if (!P || P->paused || (g_bench && g_nophys)) return;
+  int n0 = sim::count();
+  double total = dt * P->timeScale;
+  // 自动限速: 预测本帧最大位移 v*total 超过阈值则等比缩小时间步长 (可关闭)
+  // 判据用"相对速度" (扣除网格局域平均流速后的 p75): 整体漂移/旋转/膨胀是共同运动,
+  // 不该被限速器当成误差; 只有粒子相对邻近流体的运动才限制, 因此不同预设/尺度下
+  // 推进速率一致, 也不会被引力加热后的整体流速抬升拖慢。
+  float limiter = 1.f;
+  if (P->autoSpeed && n0 > 0) {
+    const float MAX_DISP = 0.02f;  // 单帧允许的最大世界位移
+    float disp = sim::speed_percentile(0.75f) * (float)total;
+    if (disp > MAX_DISP) limiter = MAX_DISP / disp;
+  }
+  g_lastLimiter = limiter;
+  total *= limiter;
+  int rate = n0 > 1500 ? 120 : 240;
+  int sub = std::min(n0 > 1500 ? 4 : 32, std::max(1, (int)lround(total * rate)));
+  float d = (float)(total / sub);
+  for (int s = 0; s < sub; s++) sim::step(d, P->g, P->eps);
+  if (!sim::particle_mode()) sim::remove_outside(P->bound);   // 粒子模式不重排 (保持种类对齐)
+  g_simDays += total;
+}
+
 void GLView::paintGL() {
+  if (g_nowindow) return;   // 无窗口模式不渲染; 物理由主机定时器 advancePhysics 推进
   if (g_latticeMode) { paintLattice(); return; }
   // 上一帧的计时结果先收走 (帧首取, 保证不阻塞且能覆盖每帧)
   bool cFade = false, cBody = false, cLine = false, cAll = false;
@@ -1498,28 +1548,7 @@ void GLView::paintGL() {
 
   // ---- 物理 ----
   double tPhys0 = (double)clock.nsecsElapsed();
-  if (!P->paused && !(g_bench && g_nophys)) {
-    int n0 = sim::count();
-    double total = dt * P->timeScale;
-    // 自动限速: 预测本帧最大位移 v*total 超过阈值则等比缩小时间步长 (可关闭)
-    // 判据用"相对速度" (扣除网格局域平均流速后的 p75): 整体漂移/旋转/膨胀是共同运动,
-    // 不该被限速器当成误差; 只有粒子相对邻近流体的运动才限制, 因此不同预设/尺度下
-    // 推进速率一致, 也不会被引力加热后的整体流速抬升拖慢。
-    float limiter = 1.f;
-    if (P->autoSpeed && n0 > 0) {
-      const float MAX_DISP = 0.02f;  // 单帧允许的最大世界位移
-      float disp = sim::speed_percentile(0.75f) * (float)total;
-      if (disp > MAX_DISP) limiter = MAX_DISP / disp;
-    }
-    g_lastLimiter = limiter;
-    total *= limiter;
-    int rate = n0 > 1500 ? 120 : 240;
-    int sub = std::min(n0 > 1500 ? 4 : 32, std::max(1, (int)lround(total * rate)));
-    float d = (float)(total / sub);
-    for (int s = 0; s < sub; s++) sim::step(d, P->g, P->eps);
-    if (!sim::particle_mode()) sim::remove_outside(P->bound);   // 粒子模式不重排 (保持种类对齐)
-    g_simDays += total;
-  }
+  advancePhysics(dt);
   sim::Stats st = sim::stats();
 
   // ---- 填充实例缓冲 ----
@@ -1531,7 +1560,7 @@ void GLView::paintGL() {
       sim::gl_unmap(cudaRes);
     }
   } else {
-    sim::fill_render_buffer(hostStage.data(), n);
+    sim::fetch_render_buffer(hostStage.data(), n);
     glBindBuffer(GL_ARRAY_BUFFER, vboRender);
     glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)n * 16, hostStage.data());
   }
@@ -1697,8 +1726,7 @@ void GLView::paintGL() {
     }
   }
   g_frameCount++;
-  g_fpsAccum += fps;
-  g_physAccum += st.step_ms;
+
   if (!g_bench && g_stats && (g_frameCount % 15 == 0)) {
     char buf[256];
     char limStr[32] = "";
@@ -2435,7 +2463,8 @@ int main(int argc, char** argv) {
 
   auto* timer = new QTimer(&win);
   QObject::connect(timer, &QTimer::timeout, [&]() { view->update(); });
-  timer->start(g_bench ? 0 : 1);
+  // 无窗口模式不依赖隐藏 QOpenGLWidget 的 paintGL, 用 16ms 定时器直接推进物理
+  timer->start(g_nowindow ? 16 : (g_bench ? 0 : 1));
 
   win.resize(1180, 760);
   if (g_bench) {
@@ -2476,20 +2505,28 @@ int main(int argc, char** argv) {
     });
   }
   // ---- 无窗口模式 ----
-  // 不 show 窗口; QOpenGLWidget 未显示时也会渲染到 FBO (update() 触发 paintGL),
-  // 物理与渲染照常进行。未读档时先布置预设。
+  // 不 show 窗口时 QOpenGLWidget 可能不会触发 paintGL, 因此物理由本定时器直接推进
+  // (advancePhysics), 不渲染/不碰 GL/不填渲染缓冲; 保存计划仍按墙钟计时。
   if (g_nowindow) {
     if (!g_loadFrom && sim::count() == 0) view->applyPreset(g_preset);
     QElapsedTimer st;
     st.start();
+    QElapsedTimer physClock;
+    physClock.start();
+    double lastPhysSec = 0.0;
     bool loadDone = !g_loadFrom;   // 读档未完成前不启动保存计时 (避免存到空状态)
     double nextLoopSave = g_loopSave > 0 ? g_loopSave : 1e300;
     QObject::connect(timer, &QTimer::timeout, [&]() {
+      double physNow = physClock.nsecsElapsed() * 1e-9;
       if (!loadDone) {
+        lastPhysSec = physNow;
         if (g_loadFailed) { qApp->quit(); return; }
         if (sim::count() > 0 || !g_loadFrom) { loadDone = true; st.start(); }
         else return;
       }
+      double pdt = std::min(1.0 / 30.0, std::max(0.0, physNow - lastPhysSec));
+      lastPhysSec = physNow;
+      if (pdt > 0.0) view->advancePhysics(pdt);
       double el = st.elapsed() * 1e-3;
       if (g_loopSave > 0 && el >= nextLoopSave) { do_save(nullptr); nextLoopSave += g_loopSave; }
       if (g_saveAt > 0 && el >= g_saveAt) { do_save(nullptr); qApp->quit(); }

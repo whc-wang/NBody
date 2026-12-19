@@ -6,6 +6,7 @@
 #include <cmath>
 
 static unsigned rng = 12345u;
+static int g_fail = 0;
 static float urand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return (float)(rng & 0xFFFFFF) / 16777216.f; }
 
 int main(int argc, char** argv) {
@@ -60,7 +61,18 @@ int main(int argc, char** argv) {
     }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     printf("%-22s %-8d %-12.4f %d → %d\n", s.name, heavy, tot / REP, s.n, after);
+    // 正确性断言: 合并后数量在 (0,n] 且总质量守恒; 失败返回非零
+    int cnt = sim::count();
+    double min0 = 0, min1 = 0;
+    for (int i = 0; i < s.n; i++) min0 += m[i];
+    if (cnt <= 0 || cnt > s.n) { fprintf(stderr, "PERF FAIL: count %d after %d for %s\n", cnt, s.n, s.name); g_fail++; continue; }
+    std::vector<float> fx(cnt), fy(cnt), fvx(cnt), fvy(cnt), fm(cnt);
+    int got = sim::fetch_all(fx.data(), fy.data(), fvx.data(), fvy.data(), fm.data(), cnt);
+    for (int i = 0; i < got; i++) min1 += fm[i];
+    if (got != cnt || fabs(min1 - min0) > 1e-3 * std::max(1.0, min0)) {
+      fprintf(stderr, "PERF FAIL: mass %.6f -> %.6f for %s\n", min0, min1, s.name); g_fail++;
+    }
   }
   sim::shutdown();
-  return 0;
+  return g_fail ? 1 : 0;
 }
