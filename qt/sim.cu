@@ -24,7 +24,8 @@ struct DBox { float xmin, ymin, ext, rootHalf; };
 int g_maxN = 0;
 int g_n = 0;
 
-float *dPX, *dPY, *dVX, *dVY, *dMS, *dAX, *dAY;
+float *dPX, *dPY, *dVX, *dVY, *dMS;
+float2 *dA = nullptr;      // 交错加速度 (8B/体): BH 随机写回只需 1 个 sector, 去 unscatter
 float *dPX2, *dPY2, *dVX2, *dVY2, *dMS2;  // remove_outside 双缓冲: 原地紧凑会覆盖尚未读取的槽位 → 坐标跳变
 float *dPB = nullptr;              // 预览轨迹
 int   g_pnc = 0;
@@ -44,17 +45,16 @@ struct BHTree {
   int capN = 0, maxDepth = 8, maxNodes = 0;
   float rootHalf = 1.f;
   uint32_t *keys = nullptr, *keysS = nullptr;
-  float4* aos = nullptr; float *dAXs = nullptr, *dAYs = nullptr;
+  float4* aos = nullptr;
   unsigned* bb = nullptr; DBox* box = nullptr;
   int *order = nullptr, *orderS = nullptr;
   float4* sb = nullptr;
   uint32_t *keysA[2] = {nullptr, nullptr};
   int *parA[2] = {nullptr, nullptr};
   int *idx = nullptr, *idx2 = nullptr, *lastIdx = nullptr;
-  int *rank = nullptr, *rankL = nullptr, *rankL2 = nullptr, *starts = nullptr;
-  int *gAlive = nullptr, *gRank = nullptr;
-  int *btot = nullptr, *boffA = nullptr, *boffB = nullptr, *boffC = nullptr;
-  int *d_nNodes = nullptr, *d_nAlive = nullptr, *d_mActive = nullptr, *h_mActive = nullptr;
+  int *starts = nullptr;
+  int *btot = nullptr, *bAlive = nullptr, *boffA = nullptr, *boffC = nullptr;
+  int *d_nNodes = nullptr, *d_mActive = nullptr, *h_mActive = nullptr;
   float4* nF = nullptr; int2* nC = nullptr;
   int2* levInfo = nullptr;
   static const int LEV_CAP = 24;      // 层信息槽位数 (需 ≥ maxDepth+2)
@@ -69,20 +69,17 @@ struct BHTree {
     maxNodes = 4 * N + 64;
     auto M = [](auto** p, size_t bytes) { CK(cudaMalloc((void**)p, bytes)); };
     M(&keys, N * 4); M(&keysS, N * 4); M(&order, N * 4); M(&orderS, N * 4);
-    M(&aos, (size_t)N * 16); M(&dAXs, N * 4); M(&dAYs, N * 4);
+    M(&aos, (size_t)N * 16);
     M(&bb, 16); M(&box, sizeof(DBox));
     M(&sb, (size_t)N * 16);
     M(&keysA[0], N * 4); M(&keysA[1], N * 4);
     M(&parA[0], N * 4); M(&parA[1], N * 4);
     M(&idx, N * 4); M(&idx2, N * 4);
-    M(&rank, N * 4); M(&rankL, N * 4); M(&rankL2, N * 4);
-    // starts 需容纳 d_nNodes 个组的边界 + 哨兵: 深层 (大 N 自适应树深) 节点数可超 N,
-    // 且 k_flags_compact 读 starts[g+1] (g=m-1)、k_make_link 读 starts[g-4..g] 都可能越界
+    // starts 需容纳 d_nNodes 个组的边界 + 哨兵: 深层 (大 N 自适应树深) 节点数可超 N
     M(&starts, (size_t)(maxNodes + 8) * 4);
-    M(&gAlive, N * 4); M(&gRank, N * 4);
     int nb = (N + SBLK - 1) / SBLK + 1;
-    M(&btot, nb * 4); M(&boffA, nb * 4); M(&boffB, nb * 4); M(&boffC, nb * 4);
-    M(&d_nNodes, 4); M(&d_nAlive, 4); M(&d_mActive, 4);
+    M(&btot, nb * 4); M(&bAlive, nb * 4); M(&boffA, nb * 4); M(&boffC, nb * 4);
+    M(&d_nNodes, 4); M(&d_mActive, 4);
     CK(cudaMallocHost(&h_mActive, 4));
     CK(cudaMallocHost(&h_lev, sizeof(int2) * BHTree::LEV_CAP));
     M(&nF, (size_t)maxNodes * 16); M(&nC, (size_t)maxNodes * 8);
@@ -91,12 +88,11 @@ struct BHTree {
   }
   void freeAll() {
     for (void** p : {(void**)&keys, (void**)&keysS, (void**)&order, (void**)&orderS,
-                     (void**)&aos, (void**)&dAXs, (void**)&dAYs, (void**)&bb, (void**)&box,
+                     (void**)&aos, (void**)&bb, (void**)&box,
                      (void**)&sb, (void**)&keysA[0], (void**)&keysA[1], (void**)&parA[0],
-                     (void**)&parA[1], (void**)&idx, (void**)&idx2, (void**)&rank,
-                     (void**)&rankL, (void**)&rankL2, (void**)&starts, (void**)&gAlive,
-                     (void**)&gRank, (void**)&btot, (void**)&boffA, (void**)&boffB,
-                     (void**)&boffC, (void**)&d_nNodes, (void**)&d_nAlive, (void**)&d_mActive,
+                     (void**)&parA[1], (void**)&idx, (void**)&idx2, (void**)&starts,
+                     (void**)&btot, (void**)&bAlive, (void**)&boffA, (void**)&boffC,
+                     (void**)&d_nNodes, (void**)&d_mActive,
                      (void**)&nF, (void**)&nC, (void**)&levInfo})
       if (*p) { cudaFree(*p); *p = nullptr; }
     if (h_mActive) { cudaFreeHost(h_mActive); h_mActive = nullptr; }
@@ -133,7 +129,7 @@ __device__ __forceinline__ uint32_t part1by1(uint32_t v) {
 // ---------------- 直和 ----------------
 constexpr int TBLK = 256;
 __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ y,
-                         const float* __restrict__ m, float* ax, float* ay,
+                         const float* __restrict__ m, float2* a,
                          int n, float g, float eps2) {
   __shared__ float sx[TBLK], sy[TBLK], sm[TBLK];
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -158,29 +154,10 @@ __global__ void k_direct(const float* __restrict__ x, const float* __restrict__ 
     }
     __syncthreads();
   }
-  if (active) { ax[i] = accx; ay[i] = accy; }
+  if (active) a[i] = make_float2(accx, accy);
 }
 
 // ---------------- BH 内核 ----------------
-__global__ void k_flags_head(int* rankL, int* btot, const uint32_t* keysA, int shift, int m) {
-  typedef cub::BlockScan<int, SBLK> BS;
-  __shared__ typename BS::TempStorage tmp;
-  int i = blockIdx.x * SBLK + threadIdx.x;
-  int head = 0;
-  if (i < m) {
-    uint32_t cur = keysA[i] >> shift;
-    uint32_t prev = (i == 0) ? 0xFFFFFFFFu : (keysA[i - 1] >> shift);
-    head = (i == 0 || cur != prev) ? 1 : 0;
-  }
-  int excl = 0, agg = 0;
-  BS(tmp).ExclusiveSum(head, excl, agg);
-  if (i < m) rankL[i] = excl;
-  if (threadIdx.x == 0) btot[blockIdx.x] = agg;
-}
-// cub BlockScan 的 items 按 blocked 顺序: 用 threadIdx*IT + k 取数
-// 对 btot[0..nb) 做全局 exclusive scan → boff, 并求总和 → d_total。
-// 原版单 block 1024 线程 × IT=8 只覆盖 8192 个元素; nb 更大时 (粒子数 > 2^21) 必须分块
-// 串行累加 carry, 否则 boff 高段与总和错误 → 下游 rank/starts 全乱 (大粒子数崩溃根因)。
 __global__ void k_block_off(int* boff, int* d_total, const int* btot, int nb) {
   typedef cub::BlockScan<int, 1024> BS;
   __shared__ typename BS::TempStorage tmp;
@@ -200,47 +177,95 @@ __global__ void k_block_off(int* boff, int* d_total, const int* btot, int nb) {
   }
   if (threadIdx.x == 0 && d_total) *d_total = carry;
 }
-__global__ void k_starts(const int* rankL, const int* boff, const uint32_t* keysA, int shift,
-                         int* rank, int* starts, int m, int* d_nNodes) {
-  if (blockIdx.x == 0 && threadIdx.x == 0) starts[*d_nNodes] = m;
-  int i = blockIdx.x * SBLK + threadIdx.x;
-  if (i >= m) return;
-  uint32_t cur = keysA[i] >> shift;
-  uint32_t prev = (i == 0) ? 0xFFFFFFFFu : (keysA[i - 1] >> shift);
-  int head = (i == 0 || cur != prev) ? 1 : 0;
-  int g = rankL[i] + boff[blockIdx.x];
-  rank[i] = g;
-  if (head) starts[g] = i;
-}
-__global__ void k_flags_alive(int* gAlive, int* rankL, int* btot, const int* starts,
-                              const int* d_nNodes, const int* parA, const int2* nC, int m) {
-  typedef cub::BlockScan<int, SBLK> BS;
-  __shared__ typename BS::TempStorage tmp;
-  int g = blockIdx.x * SBLK + threadIdx.x;
-  int nNodes = *d_nNodes;
-  int alive = 0;
-  if (g < m) {
-    alive = (g < nNodes && nC[parA[starts[g]]].y >= 0) ? 1 : 0;
-    gAlive[g] = alive;
+// warp ballot + popc 求块内两个 1-bit 标志的前缀/块聚合 (SBLK=256=8 个 warp)。
+// 取代 CUB BlockScan: 只需 1 次 syncthreads, 无通用 shared 扫描开销。
+constexpr int NWARP = SBLK / 32;
+__device__ __forceinline__ void block_excl_bits(int head, int alive, int& exclH, int& exclA) {
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  unsigned mh = __ballot_sync(0xFFFFFFFFu, head);
+  unsigned ma = __ballot_sync(0xFFFFFFFFu, alive);
+  unsigned lower = (1u << lane) - 1u;
+  int lh = __popc(mh & lower), la = __popc(ma & lower);
+  __shared__ int sh[NWARP], sa[NWARP];
+  if (lane == 0) { sh[wid] = __popc(mh); sa[wid] = __popc(ma); }
+  __syncthreads();
+  int wh = 0, wa = 0;
+  #pragma unroll
+  for (int w = 0; w < NWARP; w++) {
+    if (w < wid) { wh += sh[w]; wa += sa[w]; }
   }
-  int excl = 0, agg = 0;
-  BS(tmp).ExclusiveSum(alive, excl, agg);
-  if (g < m) rankL[g] = excl;
-  if (threadIdx.x == 0) btot[blockIdx.x] = agg;
+  exclH = wh + lh; exclA = wa + la;
 }
+// 计数每个 block 的组头数 (bHead) 与活跃元素数 (bAlive): 不写元素数组, 供两次 block_off 全局扫描。
+__global__ void k_count_groups(const uint32_t* keysA, int shift, int m,
+                               int* bHead, int* bAlive, int doCompact) {
+  int i = blockIdx.x * SBLK + threadIdx.x;
+  int head = 0, alive = 0;
+  if (i < m) {
+    int cur = (int)(keysA[i] >> shift);
+    int prev = (i == 0) ? -1 : (int)(keysA[i - 1] >> shift);
+    int next = (i + 1 < m) ? (int)(keysA[i + 1] >> shift) : -1;
+    head = (i == 0 || cur != prev) ? 1 : 0;
+    if (doCompact) alive = ((i > 0 && cur == prev) || (i + 1 < m && cur == next)) ? 1 : 0;
+  }
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  unsigned mh = __ballot_sync(0xFFFFFFFFu, head);
+  unsigned ma = __ballot_sync(0xFFFFFFFFu, alive);
+  __shared__ int sh[NWARP], sa[NWARP];
+  if (lane == 0) { sh[wid] = __popc(mh); sa[wid] = __popc(ma); }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int th = 0, ta = 0;
+    #pragma unroll
+    for (int w = 0; w < NWARP; w++) { th += sh[w]; ta += sa[w]; }
+    bHead[blockIdx.x] = th;
+    if (doCompact) bAlive[blockIdx.x] = ta;
+  }
+}
+// 单趟构建一层: 写组起点 starts[g], 并把本层多体组元素压缩散射到下一层缓冲 (keys/idx/par)。
+// 读 keys(+neighbors)/idx/par 各一次; 取代旧的 flags_head + starts + flags_compact + scatter 四趟。
+__global__ void k_build_level(const uint32_t* keysA, const int* idxA,
+                              int shift, int m, int baseL,
+                              const int* boffA, const int* boffC, const int* d_nNodes,
+                              int* starts, uint32_t* keysOut, int* idxOut, int* parOut,
+                              int doCompact) {
+  int i = blockIdx.x * SBLK + threadIdx.x;
+  if (blockIdx.x == 0 && threadIdx.x == 0) starts[*d_nNodes] = m;
+  int cur = 0, prev = -1, next = -1, head = 0, alive = 0;
+  uint32_t key = 0; int iv = 0;
+  if (i < m) {
+    key = keysA[i];
+    cur = (int)(key >> shift);
+    prev = (i == 0) ? -1 : (int)(keysA[i - 1] >> shift);
+    next = (i + 1 < m) ? (int)(keysA[i + 1] >> shift) : -1;
+    head = (i == 0 || cur != prev) ? 1 : 0;
+    if (doCompact) {
+      alive = ((i > 0 && cur == prev) || (i + 1 < m && cur == next)) ? 1 : 0;
+      iv = idxA[i];
+    }
+  }
+  int exclH, exclA;
+  block_excl_bits(head, alive, exclH, exclA);
+  if (i < m) {
+    // exclH = 本块内 i 之前的组头数; 非组头元素比所属组号大 1 → head-1 修正
+    int g = exclH + boffA[blockIdx.x] + head - 1;
+    if (head) starts[g] = i;
+    if (doCompact && alive) {
+      int q = exclA + boffC[blockIdx.x];
+      keysOut[q] = key; idxOut[q] = iv; parOut[q] = baseL + g;
+    }
+  }
+}
+// 组节点与父节点链接: 所有组均为有效节点 (活跃元素保证父节点为内部节点), 节点号=baseL+g 顺序分配。
 __global__ void k_make_link(const int* starts, const int* d_nNodes, const int* idxA,
-                            const int* gRankL, const int* boff, const int* d_nAlive,
-                            const int* gAlive, const int* parA, int2* levInfo, int L,
-                            const DBox* box, int isLast, const float4* sb, float4* nF, int2* nC) {
+                            const int* parA, int baseL, int L, const DBox* box, int isLast,
+                            const float4* sb, float4* nF, int2* nC, int2* levInfo) {
   float hw = box->rootHalf * exp2f(-(float)L);
   int nNodes = *d_nNodes;
-  int2 pl = levInfo[L - 1];
-  int base = pl.x + pl.y;
-  if (blockIdx.x == 0 && threadIdx.x == 0) levInfo[L] = make_int2(base, *d_nAlive);
+  if (blockIdx.x == 0 && threadIdx.x == 0) levInfo[L] = make_int2(baseL, nNodes);
   for (int g = blockIdx.x * blockDim.x + threadIdx.x; g < nNodes; g += blockDim.x * gridDim.x) {
-    if (!gAlive[g]) continue;
     int s = starts[g], e = starts[g + 1], cnt = e - s;
-    int id = base + gRankL[g] + boff[g >> 8];
+    int id = baseL + g;
     if (cnt == 1) {
       int b = idxA[s];
       float4 bb = sb[b];
@@ -258,62 +283,19 @@ __global__ void k_make_link(const int* starts, const int* d_nNodes, const int* i
       nF[id] = make_float4(0.f, 0.f, 0.f, hw);
       nC[id] = make_int2(0, 0);
     }
-    int par = parA[s];
+    int par = (L == 1) ? 0 : parA[s];
     bool first = true;
-    for (int k = g - 1; k >= 0 && k > g - 5; k--) {
-      if (!gAlive[k]) continue;
-      if (parA[starts[k]] == par) first = false;
-      break;
-    }
+    if (g > 0) { int pp = (L == 1) ? 0 : parA[starts[g - 1]]; if (pp == par) first = false; }
     if (first) {
       int cc = 1;
       for (int k = g + 1; k < nNodes && cc < 4; k++) {
-        if (!gAlive[k]) continue;
-        if (parA[starts[k]] != par) break;
+        int pk = (L == 1) ? 0 : parA[starts[k]];
+        if (pk != par) break;
         cc++;
       }
       nC[par] = make_int2(id, cc);
     }
   }
-}
-// 压缩下一层参与元素 (属于多体组的元素): 不再随机读 starts / 重算组号两次随机查表。
-// 一个元素属于多体组 <=> 相邻 key 前缀与它相同 (前或后), 只需邻居 key (合并访存)。
-// 原 scatter 需要的父节点号在此直接算好写回 rank[i] (之后 rank 不再被使用),
-// scatter 退化为纯流式拷贝, 去掉 starts/gRankL/boffB 的逐元素随机访问。
-__global__ void k_flags_compact(int* rankL, int* btot, const uint32_t* keysIn, int* rank,
-                                const int2* levInfo, const int* gRankL, const int* boffB,
-                                int L, int shift, int m) {
-  typedef cub::BlockScan<int, SBLK> BS;
-  __shared__ typename BS::TempStorage tmp;
-  int i = blockIdx.x * SBLK + threadIdx.x;
-  int alive = 0;
-  if (i < m) {
-    uint32_t cur = keysIn[i] >> shift;
-    bool samePrev = (i > 0) && ((keysIn[i - 1] >> shift) == cur);
-    bool sameNext = (i + 1 < m) && ((keysIn[i + 1] >> shift) == cur);
-    alive = (samePrev || sameNext) ? 1 : 0;
-    if (alive) {
-      int head = samePrev ? 0 : 1;
-      int g = rank[i] + head - 1;
-      rank[i] = levInfo[L].x + gRankL[g] + boffB[g >> 8];
-    }
-  }
-  int excl = 0, agg = 0;
-  BS(tmp).ExclusiveSum(alive, excl, agg);
-  if (i < m) rankL[i] = alive ? excl : -1;
-  if (threadIdx.x == 0) btot[blockIdx.x] = agg;
-}
-__global__ void k_scatter(const uint32_t* keysIn, const int* idxIn, const int* rankL,
-                          const int* boff, const int* parIn,
-                          uint32_t* keysOut, int* idxOut, int* parOut, int m) {
-  int i = blockIdx.x * SBLK + threadIdx.x;
-  if (i >= m) return;
-  int r = rankL[i];
-  if (r < 0) return;
-  int q = r + boff[blockIdx.x];
-  keysOut[q] = keysIn[i];
-  idxOut[q] = idxIn[i];
-  parOut[q] = parIn[i];
 }
 __global__ void k_aggregate(const int2* levInfo, int L, float4* nF, const int2* nC) {
   int2 li = levInfo[L];
@@ -330,22 +312,29 @@ __global__ void k_aggregate(const int2* levInfo, int L, float4* nF, const int2* 
     nF[id] = make_float4(mt, mx / mt, my / mt, nF[id].w);
   }
 }
+// 遍历直接按 orderS 写回原序 float2 加速度: 交错 8B 随机写只需 1 个 32B sector,
+// 且省掉原先独立的 k_unscatter 一整个内核与中间 dAXs/dAYs 读写。
 __global__ void k_bh_accel(const float4* __restrict__ nF, const int2* __restrict__ nC,
                            const int* __restrict__ lastIdx, const float4* __restrict__ sb,
-                           float* ax, float* ay, int n, float g, float eps2, float theta2) {
+                           const int* __restrict__ orderS, float2* __restrict__ a,
+                           int n, float g, float eps2, float theta2) {
+  // 共享内存栈: 每线程最多存 32 项 (实测 D11 max 17, D16 晚态 max 28), 布局 [sp][tid] 无 bank 冲突;
+  // 极少数 >32 层退化用 ov[64] 本地溢出 (总深度上限 ≤ 3*16=48)。
+  // 原 st[64] 每线程 256B local stack 在 3M 下每步产生 ~1GB 本地栈访存, 是遍历主要瓶颈。
+  __shared__ int sst[32][SBLK];
   for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
     float4 bi = sb[i];
     const float xi = bi.x, yi = bi.y;
     float accx = 0.f, accy = 0.f;
-    int st[64];
+    int ov[64];
     int sp = 0;
-    st[sp++] = 0;
-    while (sp) {
-      int id = st[--sp];
+    int id = 0;
+    while (true) {
       float4 F = __ldg(&nF[id]);
       int2 C = __ldg(&nC[id]);
       float dx = F.y - xi, dy = F.z - yi;
       float d2 = dx * dx + dy * dy + eps2;
+      bool descend = false;
       if (C.y >= 0) {
         float s = 2.0f * F.w;
         if (s * s < theta2 * d2) {
@@ -353,7 +342,13 @@ __global__ void k_bh_accel(const float4* __restrict__ nF, const int2* __restrict
           accx += dx * w; accy += dy * w;
         } else {
           int c1 = C.x + C.y;
-          for (int c = C.x; c < c1; c++) st[sp++] = c;
+          // 保持与旧版栈弹出相同的访问顺序 (最高子节点优先), 少 push/pop 一次
+          for (int c = C.x; c < c1 - 1; c++) {
+            if (sp < 32) sst[sp][threadIdx.x] = c; else ov[sp - 32] = c;
+            sp++;
+          }
+          id = c1 - 1;
+          descend = true;
         }
       } else if (C.y == -1) {
         if (C.x != i) {
@@ -373,18 +368,23 @@ __global__ void k_bh_accel(const float4* __restrict__ nF, const int2* __restrict
           accx += ddx * w; accy += ddy * w;
         }
       }
+      if (descend) continue;
+      if (sp == 0) break;
+      --sp;
+      id = (sp < 32) ? sst[sp][threadIdx.x] : ov[sp - 32];
     }
-    ax[i] = accx; ay[i] = accy;
+    a[orderS[i]] = make_float2(accx, accy);
   }
 }
 
 // ---------------- 其它 ----------------
 __global__ void k_integrate(float* x, float* y, float* vx, float* vy,
-                            const float* ax, const float* ay, int n, float dt) {
+                            const float2* a, int n, float dt) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
-  vx[i] += ax[i] * dt;
-  vy[i] += ay[i] * dt;
+  float2 ai = a[i];
+  vx[i] += ai.x * dt;
+  vy[i] += ai.y * dt;
   x[i] += vx[i] * dt;
   y[i] += vy[i] * dt;
 }
@@ -955,15 +955,12 @@ __global__ void k_pack_morton(float4* aos, uint32_t* keys, int* order,
   order[i] = i;
 }
 // 融合: gather4 + init0 + root + levInfo[0] (原 3 kernel + 每次 H2D 拷贝 → 1 kernel)
-__global__ void k_gather_init(float4* sb, const float4* aos, const uint32_t* keysS,
-                              uint32_t* keysA, const int* orderS, int* idxA, int* parA, int n,
+__global__ void k_gather_init(float4* sb, const float4* aos, const int* orderS, int* idxA, int n,
                               const DBox* box, float4* nF, int2* nC, int2* levInfo) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
-    sb[i] = aos[orderS[i]];
-    keysA[i] = keysS[i];
+    sb[i] = __ldg(&aos[orderS[i]]);
     idxA[i] = i;
-    parA[i] = 0;
   }
   if (i == 0) {
     float rh = box->rootHalf;
@@ -975,29 +972,26 @@ __global__ void k_gather_init(float4* sb, const float4* aos, const uint32_t* key
 // 统计最深 multi-leaf 的最大粒子数: 用于长时演化自适应加深树
 // (离群体撑大 AABB + 引力坍缩使固定树的深层叶子膨胀 → 逐体精确两两求和 O(Σk²) 爆炸)
 __global__ void k_leaf_max(const int2* __restrict__ nC, int nNodes, int* out) {
-  __shared__ int sm[SBLK];
-  int i = blockIdx.x * SBLK + threadIdx.x;
+  __shared__ int sm[NWARP];
   int v = 0;
-  if (i < nNodes) {
-    int c = nC[i].y;
-    if (c <= -2) v = -c - 1;
+  for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nNodes; j += blockDim.x * gridDim.x) {
+    int c = nC[j].y;
+    if (c <= -2) { int k = -c - 1; if (k > v) v = k; }
   }
-  sm[threadIdx.x] = v;
+  for (int off = 16; off > 0; off >>= 1) {
+    int o = __shfl_down_sync(0xFFFFFFFFu, v, off);
+    if (o > v) v = o;
+  }
+  int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+  if (lane == 0) sm[wid] = v;
   __syncthreads();
-  for (int off = SBLK / 2; off > 0; off >>= 1) {
-    if (threadIdx.x < off && sm[threadIdx.x + off] > sm[threadIdx.x]) sm[threadIdx.x] = sm[threadIdx.x + off];
-    __syncthreads();
+  if (threadIdx.x == 0) {
+    int m = 0;
+    #pragma unroll
+    for (int w = 0; w < NWARP; w++) if (sm[w] > m) m = sm[w];
+    if (m > 0) atomicMax(out, m);
   }
-  if (threadIdx.x == 0 && sm[0] > 0) atomicMax(out, sm[0]);
 }
-__global__ void k_unscatter(float* ax, float* ay, const float* axS, const float* ayS,
-                            const int* order, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  int b = order[i];
-  ax[b] = axS[i]; ay[b] = ayS[i];
-}
-
 // 长时演化自适应树深: 最深 multi-leaf 超过此规模后用一步前的统计加深树深
 // (每层 2bit/轴 → 致密区叶子粒子数约 /4; 一步延迟对分钟级演化无影响)
 static bool g_adaptDepth = true;
@@ -1020,33 +1014,32 @@ void bh_accel(int n, float g, float eps2) {
   size_t tmp = 0;
   cub::DeviceRadixSort::SortPairs(nullptr, tmp, T.keys, T.keysS, T.order, T.orderS, n);
   cub::DeviceRadixSort::SortPairs(scratch(tmp), tmp, T.keys, T.keysS, T.order, T.orderS, n);
-  k_gather_init<<<G, 256>>>(T.sb, T.aos, T.keysS, T.keysA[0], T.orderS, T.idx, T.parA[0],
-                            n, T.box, T.nF, T.nC, T.levInfo);
+  k_gather_init<<<G, 256>>>(T.sb, T.aos, T.orderS, T.idx, n, T.box, T.nF, T.nC, T.levInfo);
 
   int lastLevel = 0;
   T.lastIdx = T.idx;
   if (n > 1) {
-    int m = n, cur = 0;
+    int m = n, cur = -1, baseL = 1;
     for (int L = 1; L <= D; L++) {
       int shift = 32 - 2 * L;
       int nb = (m + SBLK - 1) / SBLK;
-      k_flags_head<<<nb, SBLK>>>(T.rankL, T.btot, T.keysA[cur], shift, m);
-      k_block_off<<<1, 1024>>>(T.boffA, T.d_nNodes, T.btot, nb);
-      k_starts<<<nb, SBLK>>>(T.rankL, T.boffA, T.keysA[cur], shift, T.rank, T.starts, m, T.d_nNodes);
-      k_flags_alive<<<nb, SBLK>>>(T.gAlive, T.rankL2, T.btot, T.starts, T.d_nNodes,
-                                  T.parA[cur], T.nC, m);
-      k_block_off<<<1, 1024>>>(T.boffB, T.d_nAlive, T.btot, nb);
       int isLast = (L == D) ? 1 : 0;
-      k_make_link<<<nb, SBLK>>>(T.starts, T.d_nNodes, T.idx, T.rankL2, T.boffB, T.d_nAlive,
-                                T.gAlive, T.parA[cur], T.levInfo, L, T.box, isLast,
-                                T.sb, T.nF, T.nC);
+      const uint32_t* kin = (cur < 0) ? T.keysS : T.keysA[cur];
+      uint32_t* kout = T.keysA[(cur < 0) ? 0 : (cur ^ 1)];
+      int* pout = T.parA[(cur < 0) ? 0 : (cur ^ 1)];
+      const int* pin = (cur < 0) ? nullptr : T.parA[cur];
+      k_count_groups<<<nb, SBLK>>>(kin, shift, m, T.btot, T.bAlive, isLast ? 0 : 1);
+      k_block_off<<<1, 1024>>>(T.boffA, T.d_nNodes, T.btot, nb);
+      if (!isLast) k_block_off<<<1, 1024>>>(T.boffC, T.d_mActive, T.bAlive, nb);
+      k_build_level<<<nb, SBLK>>>(kin, T.idx, shift, m, baseL,
+                                  T.boffA, T.boffC, T.d_nNodes, T.starts,
+                                  kout, T.idx2, pout, isLast ? 0 : 1);
+      int nlinkBlocks = std::min(nb, 512);
+      if (nlinkBlocks < 1) nlinkBlocks = 1;
+      k_make_link<<<nlinkBlocks, SBLK>>>(T.starts, T.d_nNodes, T.idx, pin, baseL, L, T.box,
+                                         isLast, T.sb, T.nF, T.nC, T.levInfo);
       lastLevel = L;
       if (isLast) break;
-      k_flags_compact<<<nb, SBLK>>>(T.rankL, T.btot, T.keysA[cur], T.rank,
-                                    T.levInfo, T.rankL2, T.boffB, L, shift, m);
-      k_block_off<<<1, 1024>>>(T.boffC, T.d_mActive, T.btot, nb);
-      k_scatter<<<nb, SBLK>>>(T.keysA[cur], T.idx, T.rankL, T.boffC, T.rank,
-                              T.keysA[cur ^ 1], T.idx2, T.parA[cur ^ 1], m);
       CK(cudaMemcpyAsync(T.h_mActive, T.d_mActive, 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpyAsync(T.h_lev, T.levInfo, sizeof(int2) * (D + 2), cudaMemcpyDeviceToHost));
       CK(cudaStreamSynchronize(0));
@@ -1066,8 +1059,9 @@ void bh_accel(int n, float g, float eps2) {
       int nodesNext = T.h_lev[L].x + T.h_lev[L].y;
       if (mNext == 0 || nodesNext > T.maxNodes - 8) break;
       std::swap(T.idx, T.idx2);
-      cur ^= 1;
+      cur = (cur < 0) ? 0 : (cur ^ 1);
       m = mNext;
+      baseL = nodesNext;
     }
   }
   T.lastIdx = T.idx;
@@ -1082,9 +1076,9 @@ void bh_accel(int n, float g, float eps2) {
     if (ag > 256) ag = 256;
     k_aggregate<<<ag, 256>>>(T.levInfo, L, T.nF, T.nC);
   }
-  int travGrid = std::min((n + 255) / 256, 160);
-  k_bh_accel<<<travGrid, 256>>>(T.nF, T.nC, T.lastIdx, T.sb, T.dAXs, T.dAYs, n, g, eps2, 1.0f);
-  k_unscatter<<<G, 256>>>(dAX, dAY, T.dAXs, T.dAYs, T.orderS, n);
+  int travGrid = (n + 255) / 256;
+  if (travGrid > 65535) travGrid = 65535;
+  k_bh_accel<<<travGrid, 256>>>(T.nF, T.nC, T.lastIdx, T.sb, T.orderS, dA, n, g, eps2, 1.0f);
   if (g_adaptDepth && g_leafMaxDev && T.hostNodes > 1) {
     CK(cudaMemsetAsync(g_leafMaxDev, 0, 4));
     int Gs = (T.hostNodes + 255) / 256;
@@ -1157,7 +1151,7 @@ void init(int maxN) {
   CK(cudaMalloc(&dPX2, (size_t)maxN * 4)); CK(cudaMalloc(&dPY2, (size_t)maxN * 4));
   CK(cudaMalloc(&dVX2, (size_t)maxN * 4)); CK(cudaMalloc(&dVY2, (size_t)maxN * 4));
   CK(cudaMalloc(&dMS2, (size_t)maxN * 4));
-  CK(cudaMalloc(&dAX, (size_t)maxN * 4)); CK(cudaMalloc(&dAY, (size_t)maxN * 4));
+  CK(cudaMalloc(&dA, (size_t)maxN * 8));
   CK(cudaMalloc(&dPB, 480 * 2 * 4));
   CK(cudaMallocHost(&hPB, 480 * 2 * 4));
   CK(cudaEventCreate(&evA)); CK(cudaEventCreate(&evB));
@@ -1438,7 +1432,7 @@ void step(float dt, float g, float eps) {
     g_mode = 0;
     g_treeValid = false;
     int G = (g_n + 255) / 256;
-    k_direct<<<G, 256>>>(dPX, dPY, dMS, dAX, dAY, g_n, g, e2);
+    k_direct<<<G, 256>>>(dPX, dPY, dMS, dA, g_n, g, e2);
   } else {
     g_mode = 1;
     T.alloc(g_n);
@@ -1446,7 +1440,7 @@ void step(float dt, float g, float eps) {
     g_treeValid = true;
   }
   int G = (g_n + 255) / 256;
-  k_integrate<<<G, 256>>>(dPX, dPY, dVX, dVY, dAX, dAY, g_n, dt);
+  k_integrate<<<G, 256>>>(dPX, dPY, dVX, dVY, dA, g_n, dt);
   merge();
   CK(cudaEventRecord(evB));
   g_ev_timed = true;
