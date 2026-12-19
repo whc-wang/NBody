@@ -55,8 +55,7 @@ int main() {
   p.massSlider = 33;
   p.preset = 3;
   p.flags = sim::PHYS_FLAG_AUTOSPEED | sim::PHYS_FLAG_LIGHTMERGE |
-            sim::PHYS_FLAG_CLOUDMULTI | sim::PHYS_FLAG_FIRECLUSTER |
-            sim::PHYS_FLAG_PARTICLEMODE;
+            sim::PHYS_FLAG_CLOUDMULTI | sim::PHYS_FLAG_FIRECLUSTER;
   p.cloudCount = 77;
   p.nebulaN = 12345;
   p.universeN = 6789;
@@ -73,14 +72,18 @@ int main() {
   FILE* fp = tmpfile();
   if (!fp) return fail("tmpfile save");
   if (sim::save_state(fp) != 7) return fail("save_state ret");
-  if (sim::last_save_bytes() != 148 + N * 20) return fail("last_save_bytes v4");
+  long long savedBytes = sim::last_save_bytes();
   auto bytes = readAll(fp);
   fclose(fp);
-  if ((int)bytes.size() != 148 + N * 20) return fail("file size v4");
   RawHeader h;
+  if ((int)bytes.size() < (int)sizeof(h)) return fail("short file v4");
   memcpy(&h, bytes.data(), sizeof(h));
-  if (memcmp(h.magic, "NBSV", 4) != 0 || h.ver != 4 || h.days != 7 || h.stride != 20 ||
+  if (memcmp(h.magic, "NBSV", 4) != 0 || h.ver != 4 || h.days != 7 ||
+      (h.stride != 20 && h.stride != 32) ||
       h.metaSize != (int)sizeof(sim::PhysicsParams)) return fail("header v4");
+  const long long expectSz = 148 + (long long)N * h.stride;
+  if (savedBytes != expectSz || (long long)bytes.size() != expectSz)
+    return fail("last_save_bytes/file size v4");
   sim::PhysicsParams got;
   memcpy(&got, bytes.data() + 20, sizeof(got));
   if (memcmp(&got, &p, sizeof(p)) != 0) return fail("saved metadata mismatch");
@@ -147,7 +150,7 @@ int main() {
     if (badCase(b, "unknown version accepted")) return 1;
   }
   {
-    auto b = bytes; int st = 32; memcpy(b.data() + 12, &st, 4);
+    auto b = bytes; int st = 24; memcpy(b.data() + 12, &st, 4);
     if (badCase(b, "wrong stride accepted")) return 1;
   }
   {

@@ -76,7 +76,9 @@ cd qt
 - 读档校验 `bodyStride/metaSize`、参数合法性及天体长度，损坏/截断/未知版本直接拒绝；空天体存档仍写参数块
   （main 固定 148B）。`PhysicsParams` 在 `qt/sim.h` 定义，`sim::set_save_params()` / `loaded_params()` /
   `last_load_had_params()` 供应用层读写；main GUI 读档后由回调把值同步回滑块/复选/全局 P 与 `sim::set_rho/
-  set_light_merge`，并抑制预设滑块的即时重建副作用（`g_restoringParams`）。
+  set_light_merge`，并抑制预设滑块的即时重建副作用（`g_restoringParams`）。test 版读档后同步粒子数 /
+  库仑 / 强作用 / 弦张力 / 洛伦兹 / 弱作用滑块、发射种类与团参数、核放置（Z/N/Q/反物质）、格点 β /
+  扫描数与显示开关，以及 `sim::set_particle_mode/set_particle_params`；旧 v1~v3 仍可读（保留当前参数）。
 
 回归测试：`bash run_merge_tests.sh`（数值核对 + 端到端 + 旋转盘长期行为 + 存档物理参数元数据 v4/v1/损坏 +
 性能；新增 `test_save_params.cu`）。

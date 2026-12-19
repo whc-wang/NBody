@@ -1738,7 +1738,7 @@ static float g_benchZoom = 1.f;
 static void do_save(const char* path, bool fromUi = false) {
   sim::sim_set_days((int)lround(g_simDays));
   if (g_P) {
-    // 选中物理参数随 NBSV v4 存档写入 (读档时恢复)
+    // 选中物理参数随 NBSV v4 存档写入 (读档时恢复; test 含粒子模式/作用强度/发射/核/格点参数)
     sim::PhysicsParams pp = sim::default_physics_params();
     pp.gravity = g_P->g;
     pp.softening = g_P->eps;
@@ -1747,14 +1747,28 @@ static void do_save(const char* path, bool fromUi = false) {
     pp.rho = g_rho;
     pp.cloudMass = g_cloudMass;
     pp.cloudDensity = g_cloudDensity;
+    pp.pkE = g_pkE; pp.pkB = g_pkB; pp.pAlphaS = g_pAlphaS;
+    pp.pSigma = g_pSigma; pp.pkW = g_pkW;
+    pp.prConf = 0.16f; pp.prWeak = 0.05f;
+    pp.latticeBeta = g_beta;
     pp.massSlider = g_P->massSlider;
     pp.preset = (g_lastPreset >= 0) ? g_lastPreset : g_preset;
     pp.flags = (g_P->autoSpeed ? sim::PHYS_FLAG_AUTOSPEED : 0)
              | (g_lightmerge ? sim::PHYS_FLAG_LIGHTMERGE : 0)
-             | (g_cloudMulti ? sim::PHYS_FLAG_CLOUDMULTI : 0);
+             | (g_cloudMulti ? sim::PHYS_FLAG_CLOUDMULTI : 0)
+             | (sim::particle_mode() ? sim::PHYS_FLAG_PARTICLEMODE : 0)
+             | (g_fireCluster ? sim::PHYS_FLAG_FIRECLUSTER : 0)
+             | (g_nucAnti ? sim::PHYS_FLAG_NUCANTI : 0)
+             | (g_latticeMode ? sim::PHYS_FLAG_LATTICEMODE : 0);
     pp.cloudCount = g_cloudCount;
     pp.nebulaN = g_nebulaN;
     pp.universeN = g_universeN;
+    pp.particleN = g_particleN;
+    pp.fireSpecies = g_fireSpecies;
+    pp.fireCount = g_fireCount;
+    pp.fireRU = g_fireRU; pp.fireRD = g_fireRD; pp.fireRE = g_fireRE;
+    pp.nucZ = g_nucZ; pp.nucN = g_nucN; pp.nucQ = g_nucQ;
+    pp.latticeSweeps = g_sweepsPerFrame;
     sim::set_save_params(pp);
   }
   if (g_stdout && !fromUi) {
@@ -2157,7 +2171,7 @@ int main(int argc, char** argv) {
   syncMicro();
   QObject::connect(sPart, &QSlider::valueChanged, [&](int v) {
     g_particleN = (int)lroundf(sliderToParticleN(v)); syncMicro();
-    if (g_view && g_lastPreset == 5) g_view->applyPreset(5);
+    if (!g_restoringParams && g_view && g_lastPreset == 5) g_view->applyPreset(5);
   });
   QObject::connect(sKE, &QSlider::valueChanged, [&](int v) { g_pkE = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
   QObject::connect(sAS, &QSlider::valueChanged, [&](int v) { g_pAlphaS = v / 100.f * 0.5f; syncMicro(); sim::set_particle_params(g_pkE, g_pkB, g_pAlphaS, g_pSigma, g_pkW, 0.16f, 0.05f); });
@@ -2239,6 +2253,83 @@ int main(int argc, char** argv) {
   auto* bReset = new QPushButton(QString::fromUtf8("重置粒子"), panel);
   pv->addWidget(bReset);
   QObject::connect(bReset, &QPushButton::clicked, [&]() { if (g_view) g_view->applyPreset(5); syncLabels(); });
+
+  // 读档恢复选中的物理参数: 同步 test 专用 globals/sim 与全部控件 (v4 存档; v1-v3 旧档不触发)
+  g_applyLoadedParams = [&](const sim::PhysicsParams& sp) {
+    g_restoringParams = true;
+    const bool autoSpeed = (sp.flags & sim::PHYS_FLAG_AUTOSPEED) != 0;
+    const bool lightMerge = (sp.flags & sim::PHYS_FLAG_LIGHTMERGE) != 0;
+    const bool particleMode = (sp.flags & sim::PHYS_FLAG_PARTICLEMODE) != 0;
+    const bool fireCluster = (sp.flags & sim::PHYS_FLAG_FIRECLUSTER) != 0;
+    const bool nucAnti = (sp.flags & sim::PHYS_FLAG_NUCANTI) != 0;
+    const bool latticeMode = (sp.flags & sim::PHYS_FLAG_LATTICEMODE) != 0;
+    const int preset = (sp.preset >= 0 && sp.preset <= 5) ? sp.preset : -1;
+    // 控件位置 (信号回调会量化, 之后用存档精确值覆盖)
+    sTS->setValue(std::clamp((int)lroundf(sp.timeScale * 100.f), 10, 300));
+    cbAuto->setChecked(autoSpeed);
+    cbLat->setChecked(latticeMode);
+    sBeta->setValue(std::clamp((int)lroundf(sp.latticeBeta * 10.f), 10, 60));
+    sSw->setValue(std::clamp(sp.latticeSweeps, 1, 20));
+    sPart->setValue(std::clamp((int)lroundf(particleNToSlider((float)std::max(1, sp.particleN))), 0, 100));
+    sKE->setValue(std::clamp((int)lroundf(sp.pkE / 0.5f * 100.f), 0, 100));
+    sAS->setValue(std::clamp((int)lroundf(sp.pAlphaS / 0.5f * 100.f), 0, 100));
+    sSG->setValue(std::clamp((int)lroundf(sp.pSigma / 5.f * 100.f), 0, 100));
+    sBK->setValue(std::clamp((int)lroundf(sp.pkB / 0.05f * 100.f), 0, 100));
+    sWK->setValue(std::clamp((int)lroundf(sp.pkW / 0.01f * 100.f), 0, 100));
+    cbCluster->setChecked(fireCluster);
+    sFC->setValue(std::clamp(sp.fireCount, 10, 300));
+    sRU->setValue(std::clamp(sp.fireRU, 0, 100));
+    sRD->setValue(std::clamp(sp.fireRD, 0, 100));
+    sRE->setValue(std::clamp(sp.fireRE, 0, 100));
+    {
+      int fi = 0;
+      for (int i = 0; i < combo->count(); i++)
+        if (combo->itemData(i).toInt() == sp.fireSpecies) { fi = i; break; }
+      combo->setCurrentIndex(fi);
+    }
+    spZ->setValue(std::clamp(sp.nucZ, 1, 118));
+    spN->setValue(std::clamp(sp.nucN, 0, 250));
+    spQ->setRange(-3, std::max(1, sp.nucZ));
+    spQ->setValue(std::clamp(sp.nucQ, -3, std::max(1, sp.nucZ)));
+    cbAnti->setChecked(nucAnti);
+    // 存档精确值覆盖所有滑块量化值, 并直接同步 sim/全局
+    P.g = sp.gravity;
+    P.eps = sp.softening;
+    P.timeScale = sp.timeScale;
+    P.bound = sp.bound;
+    P.autoSpeed = autoSpeed;
+    g_rho = sp.rho;
+    sim::set_rho(g_rho);
+    g_lightmerge = lightMerge;
+    sim::set_light_merge(g_lightmerge);
+    g_cloudMulti = (sp.flags & sim::PHYS_FLAG_CLOUDMULTI) != 0;
+    g_cloudCount = sp.cloudCount;
+    g_cloudMass = sp.cloudMass;
+    g_cloudDensity = sp.cloudDensity;
+    g_nebulaN = sp.nebulaN;
+    g_universeN = sp.universeN;
+    g_preset = preset;
+    g_lastPreset = preset;
+    sim::set_particle_mode(particleMode);
+    sim::set_particle_params(sp.pkE, sp.pkB, sp.pAlphaS, sp.pSigma, sp.pkW, sp.prConf, sp.prWeak);
+    g_pkE = sp.pkE; g_pkB = sp.pkB; g_pAlphaS = sp.pAlphaS;
+    g_pSigma = sp.pSigma; g_pkW = sp.pkW;
+    g_particleN = sp.particleN;
+    g_fireSpecies = sp.fireSpecies;
+    g_fireCluster = fireCluster;
+    g_fireCount = sp.fireCount;
+    g_fireRU = sp.fireRU; g_fireRD = sp.fireRD; g_fireRE = sp.fireRE;
+    g_nucZ = sp.nucZ; g_nucN = sp.nucN; g_nucQ = sp.nucQ;
+    g_nucAnti = nucAnti;
+    g_beta = sp.latticeBeta;
+    g_sweepsPerFrame = sp.latticeSweeps;
+    g_latticeMode = latticeMode;
+    syncLabels();
+    syncLat();
+    syncMicro();
+    syncFire();
+    g_restoringParams = false;
+  };
 
   // 图例: 7 种粒子颜色
   auto* legend = new QLabel(panel);

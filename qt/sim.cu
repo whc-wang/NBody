@@ -1572,10 +1572,11 @@ void merge() {
 void merge_once() { merge(); }
 
 // ---------------- 二进制存档 ----------------
-// 布局 (小端): "NBSV" | int32 版本 | int32 天数 | n × 每体记录
-//   v1: 20 字节/体 (x,y,vx,vy,m)
-//   v2: 24 字节/体 (+species int32)
-//   v3: 32 字节/体 (x,y,z,vx,vy,vz,m float32 + species int32)  ← 3D
+// 布局 (小端):
+//   v1/v2/v3: "NBSV" | int32 版本(1/2/3) | int32 天数 | n×strid(20/24/32) 旧 test 存档
+//   v4: "NBSV" | int32 版本=4 | int32 天数 | int32 bodyStride | int32 metaSize
+//       | PhysicsParams(128B) | n×bodyStride
+//   test bodyStride=32: (x,y,z,vx,vy,vz,m float32 + species int32); 另可读 main v4 stride=20
 // 天数由主机侧维护, 经 days_hint 传入以便存档记录
 static int g_days_hint = 0;
 static long long g_lastSaveBytes = 0;
@@ -1635,14 +1636,20 @@ int save_state(FILE* fp) {
     if (g_lightMerge) pp.flags |= PHYS_FLAG_LIGHTMERGE;
     else pp.flags &= ~PHYS_FLAG_LIGHTMERGE;
   }
+  if (g_particleMode) pp.flags |= PHYS_FLAG_PARTICLEMODE;
+  else pp.flags &= ~PHYS_FLAG_PARTICLEMODE;
   pp.reserved = 0;
   if (!valid_physics_params(pp)) return -1;
   char magic[4] = {'N', 'B', 'S', 'V'};
-  int ver = 3, days = g_days_hint;
+  int ver = 4, days = g_days_hint, stride = 32, metaBytes = (int)sizeof(PhysicsParams);
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
-  if (g_n == 0) { g_lastSaveBytes = 12; return 0; }
+  if (fwrite(&stride, 4, 1, fp) != 1) return -1;
+  if (fwrite(&metaBytes, 4, 1, fp) != 1) return -1;
+  if (fwrite(&pp, sizeof(pp), 1, fp) != 1) return -1;
+  const long long header = 20 + (long long)sizeof(pp);
+  if (g_n == 0) { g_lastSaveBytes = header; return days; }
   // 逐数组取回再交织, 避免设备端拼装
   std::vector<float> xs(g_n), ys(g_n), zs(g_n), vxs(g_n), vys(g_n), vzs(g_n), ms(g_n);
   std::vector<int> sps(g_n);
@@ -1663,7 +1670,7 @@ int save_state(FILE* fp) {
     *reinterpret_cast<int*>(p + 28) = sps[i];
   }
   if (fwrite(rec.data(), 1, (size_t)g_n * 32, fp) != (size_t)g_n * 32) return -1;
-  g_lastSaveBytes = 12 + (long long)g_n * 32;
+  g_lastSaveBytes = header + (long long)g_n * 32;
   return days;
 }
 
@@ -1671,9 +1678,26 @@ int load_state(FILE* fp) {
   char magic[4];
   if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "NBSV", 4) != 0) return -1;
   int ver = 0, days = 0;
-  if (fread(&ver, 4, 1, fp) != 1 || (ver < 1 || ver > 3)) return -1;
+  if (fread(&ver, 4, 1, fp) != 1) return -1;
   if (fread(&days, 4, 1, fp) != 1) return -1;
-  const int stride = (ver == 3) ? 32 : (ver == 2) ? 24 : 20;
+  int stride = 32;
+  int bodyKind = 3;   // 1: 2D 20B, 2: 2D24(sp), 3: 3D32(sp)
+  PhysicsParams pp{};
+  bool hadParams = false;
+  if (ver == 1) { stride = 20; bodyKind = 1; }
+  else if (ver == 2) { stride = 24; bodyKind = 2; }
+  else if (ver == 3) { stride = 32; bodyKind = 3; }
+  else if (ver == 4) {
+    int st = 0, mb = 0;
+    if (fread(&st, 4, 1, fp) != 1 || fread(&mb, 4, 1, fp) != 1) return -1;
+    if ((st != 32 && st != 20) || mb < (int)sizeof(PhysicsParams)) return -1;
+    if (fread(&pp, sizeof(pp), 1, fp) != 1) return -1;
+    if (mb > (int)sizeof(pp) && fseek(fp, mb - (int)sizeof(pp), SEEK_CUR) != 0) return -1;
+    if (!valid_physics_params(pp)) return -1;
+    stride = st;
+    bodyKind = (st == 32) ? 3 : 1;
+    hadParams = true;
+  } else return -1;
   long cur = ftell(fp);
   fseek(fp, 0, SEEK_END);
   long end = ftell(fp);
@@ -1681,7 +1705,19 @@ int load_state(FILE* fp) {
   long nbytes = end - cur;
   if (nbytes < 0 || nbytes % stride != 0) return -1;
   int n = (int)(nbytes / stride);
-  if (n == 0) { g_n = 0; g_days_hint = days; return days; }
+  auto applyParams = [&]() {
+    if (hadParams) {
+      g_loadedParams = pp; g_loadHadParams = true;
+      g_saveParams = pp; g_saveParamsSet = true;
+      set_rho(pp.rho);
+      set_light_merge((pp.flags & PHYS_FLAG_LIGHTMERGE) != 0);
+      set_particle_mode((pp.flags & PHYS_FLAG_PARTICLEMODE) != 0);
+      set_particle_params(pp.pkE, pp.pkB, pp.pAlphaS, pp.pSigma, pp.pkW, pp.prConf, pp.prWeak);
+    } else {
+      g_loadHadParams = false;
+    }
+  };
+  if (n == 0) { g_n = 0; g_days_hint = days; applyParams(); return days; }
   if (n > g_maxN) return -1;
   std::vector<char> rec((size_t)n * stride);
   if (fread(rec.data(), 1, (size_t)n * stride, fp) != (size_t)n * stride) return -1;
@@ -1690,14 +1726,14 @@ int load_state(FILE* fp) {
   for (int i = 0; i < n; i++) {
     const char* p = rec.data() + (size_t)stride * i;
     const float* f = reinterpret_cast<const float*>(p);
-    if (ver == 3) {
+    if (bodyKind == 3) {
       xs[i] = f[0]; ys[i] = f[1]; zs[i] = f[2];
       vxs[i] = f[3]; vys[i] = f[4]; vzs[i] = f[5]; ms[i] = f[6];
       sps[i] = *reinterpret_cast<const int*>(p + 28);
-    } else if (ver == 2) {
+    } else if (bodyKind == 2) {
       xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
       sps[i] = *reinterpret_cast<const int*>(p + 20);
-    } else {  // v1
+    } else {  // v1 / main v4 stride20
       xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
     }
   }
@@ -1721,13 +1757,7 @@ int load_state(FILE* fp) {
   for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
   g_days_hint = days;
-  if (hadParams) {
-    g_loadedParams = pp; g_loadHadParams = true;
-    g_saveParams = pp; g_saveParamsSet = true;
-    set_rho(pp.rho); set_light_merge((pp.flags & PHYS_FLAG_LIGHTMERGE) != 0);
-  } else {
-    g_loadHadParams = false;
-  }
+  applyParams();
   return days;
 }
 
