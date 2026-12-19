@@ -118,6 +118,7 @@ cd qt
 
 ```bash
 ./build.sh                                # 需要 rustup + wasm32-unknown-unknown 目标
+node physics/test_wasm.mjs                # WASM 冒烟: 分裂/预览 eps/质量守恒/无 NaN
 python3 -m http.server 8823 --bind 127.0.0.1
 # 浏览器打开 http://127.0.0.1:8823/  (WASM 需 HTTP, 不能 file:// 直开)
 ```
