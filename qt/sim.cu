@@ -972,6 +972,24 @@ __global__ void k_gather_init(float4* sb, const float4* aos, const uint32_t* key
     levInfo[0] = make_int2(0, 1);
   }
 }
+// 统计最深 multi-leaf 的最大粒子数: 用于长时演化自适应加深树
+// (离群体撑大 AABB + 引力坍缩使固定树的深层叶子膨胀 → 逐体精确两两求和 O(Σk²) 爆炸)
+__global__ void k_leaf_max(const int2* __restrict__ nC, int nNodes, int* out) {
+  __shared__ int sm[SBLK];
+  int i = blockIdx.x * SBLK + threadIdx.x;
+  int v = 0;
+  if (i < nNodes) {
+    int c = nC[i].y;
+    if (c <= -2) v = -c - 1;
+  }
+  sm[threadIdx.x] = v;
+  __syncthreads();
+  for (int off = SBLK / 2; off > 0; off >>= 1) {
+    if (threadIdx.x < off && sm[threadIdx.x + off] > sm[threadIdx.x]) sm[threadIdx.x] = sm[threadIdx.x + off];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0 && sm[0] > 0) atomicMax(out, sm[0]);
+}
 __global__ void k_unscatter(float* ax, float* ay, const float* axS, const float* ayS,
                             const int* order, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -980,9 +998,21 @@ __global__ void k_unscatter(float* ax, float* ay, const float* axS, const float*
   ax[b] = axS[i]; ay[b] = ayS[i];
 }
 
+// 长时演化自适应树深: 最深 multi-leaf 超过此规模后用一步前的统计加深树深
+// (每层 2bit/轴 → 致密区叶子粒子数约 /4; 一步延迟对分钟级演化无影响)
+static bool g_adaptDepth = true;
+static int* g_leafMaxDev = nullptr;
+static int* g_leafMaxHost = nullptr;
+constexpr int ADAPT_LEAF_MAX = 2048;
+
 void bh_accel(int n, float g, float eps2) {
-  const int D = T.maxDepth;
+  int D = T.maxDepth;
   int G = (n + 255) / 256;
+  if (g_adaptDepth && !g_leafMaxDev) {
+    CK(cudaMalloc(&g_leafMaxDev, 4));
+    CK(cudaMallocHost(&g_leafMaxHost, 4));
+    *g_leafMaxHost = 0;
+  }
   k_bbox_reset<<<1, 1>>>(T.bb);
   k_bbox<<<G, 256>>>(dPX, dPY, n, T.bb);
   k_bbox_final<<<1, 1>>>(T.bb, T.box);
@@ -1020,6 +1050,18 @@ void bh_accel(int n, float g, float eps2) {
       CK(cudaMemcpyAsync(T.h_mActive, T.d_mActive, 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpyAsync(T.h_lev, T.levInfo, sizeof(int2) * (D + 2), cudaMemcpyDeviceToHost));
       CK(cudaStreamSynchronize(0));
+      if (g_adaptDepth && g_leafMaxHost) {
+        // 上一步末尾入队的 leaf-max D2H 已被本次 level-1 同步等到
+        int lm = *g_leafMaxHost;
+        *g_leafMaxHost = 0;
+        if (lm > ADAPT_LEAF_MAX && T.hostNodes < T.maxNodes / 2) {
+          int need = 0;
+          float ratio = (float)lm / (float)ADAPT_LEAF_MAX;
+          while (ratio > 1.f && need < 8) { ratio *= 0.25f; need++; }
+          int nd = std::min(16, D + need);
+          if (nd > D) { D = nd; if (D > T.maxDepth) T.maxDepth = D; }
+        }
+      }
       int mNext = *T.h_mActive;
       int nodesNext = T.h_lev[L].x + T.h_lev[L].y;
       if (mNext == 0 || nodesNext > T.maxNodes - 8) break;
@@ -1043,6 +1085,12 @@ void bh_accel(int n, float g, float eps2) {
   int travGrid = std::min((n + 255) / 256, 160);
   k_bh_accel<<<travGrid, 256>>>(T.nF, T.nC, T.lastIdx, T.sb, T.dAXs, T.dAYs, n, g, eps2, 1.0f);
   k_unscatter<<<G, 256>>>(dAX, dAY, T.dAXs, T.dAYs, T.orderS, n);
+  if (g_adaptDepth && g_leafMaxDev && T.hostNodes > 1) {
+    CK(cudaMemsetAsync(g_leafMaxDev, 0, 4));
+    int Gs = (T.hostNodes + 255) / 256;
+    k_leaf_max<<<Gs, 256>>>(T.nC, T.hostNodes, g_leafMaxDev);
+    CK(cudaMemcpyAsync(g_leafMaxHost, g_leafMaxDev, 4, cudaMemcpyDeviceToHost));
+  }
 }
 
 }  // namespace
@@ -1096,10 +1144,13 @@ void init(int maxN) {
   int depth = 10;
   while (depth < 16 && g_maxN > (1048576LL << (2 * (depth - 10)))) depth++;
   T.maxDepth = depth;
+  g_adaptDepth = true;
+  if (const char* ad = getenv("NBHADAPT")) { if (atoi(ad) == 0) g_adaptDepth = false; }
   if (const char* d = getenv("NBHDEPTH")) {
     int v = atoi(d);
-    if (v >= 4 && v <= 16) T.maxDepth = v;
+    if (v >= 4 && v <= 16) { T.maxDepth = v; g_adaptDepth = false; }
   }
+  if (g_leafMaxHost) *g_leafMaxHost = 0;
   CK(cudaMalloc(&dPX, (size_t)maxN * 4)); CK(cudaMalloc(&dPY, (size_t)maxN * 4));
   CK(cudaMalloc(&dVX, (size_t)maxN * 4)); CK(cudaMalloc(&dVY, (size_t)maxN * 4));
   CK(cudaMalloc(&dMS, (size_t)maxN * 4));
@@ -1116,6 +1167,8 @@ void shutdown() {
   T.freeAll();
   for (float* p : {dPX2, dPY2, dVX2, dVY2, dMS2}) if (p) cudaFree(p);
   if (g_scratch) { cudaFree(g_scratch); g_scratch = nullptr; }
+  if (g_leafMaxDev) { cudaFree(g_leafMaxDev); g_leafMaxDev = nullptr; }
+  if (g_leafMaxHost) { cudaFreeHost(g_leafMaxHost); g_leafMaxHost = nullptr; }
 }
 
 void clear() { g_n = 0; g_heavyCount = 0; }
