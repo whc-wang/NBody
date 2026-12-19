@@ -55,12 +55,60 @@ bool light_merge();
 void set_rho(float rho);
 float rho();
 
-// 二进制存档 (小端): 魔数 NBSV + 版本 + 天数 + 每体 (x,y,vx,vy,m) float32
+// ---- 存档物理参数元数据 (NBSV v4, 固定 128 字节) ----
+// 保存"当前选中的物理/模拟参数"：引力 G、软化 eps、时间流速、空间边界、粒子密度 ρ、
+// 轻粒子合并、自动限速、质量/发射团/预设粒子数，以及 test 分支的粒子物理强度等。
+// 读档时恢复到 sim 与 GUI 控件；旧 v1 存档无参数块，保留当前参数且仍可读。
+constexpr int PHYS_FLAG_AUTOSPEED   = 1 << 0;   // P.autoSpeed 自动限速
+constexpr int PHYS_FLAG_LIGHTMERGE  = 1 << 1;   // 轻粒子也合并
+constexpr int PHYS_FLAG_CLOUDMULTI  = 1 << 2;   // 星云多团模式
+constexpr int PHYS_FLAG_PARTICLEMODE= 1 << 3;   // test: 微观粒子物理模式 (sim::set_particle_mode)
+constexpr int PHYS_FLAG_FIRECLUSTER = 1 << 4;   // test: 右键发射粒子团
+constexpr int PHYS_FLAG_NUCANTI     = 1 << 5;   // test: 反物质放置
+constexpr int PHYS_FLAG_LATTICEMODE = 1 << 6;   // test: 显示 SU(2) 格点规范场
+struct PhysicsParams {
+  // 引力沙盘/通用模拟参数
+  float gravity;       // 引力 G (P.g)
+  float softening;     // 软化 eps (P.eps)
+  float timeScale;     // 时间流速
+  float bound;         // 空间边界 (remove_outside)
+  float rho;           // 粒子密度 ρ (碰撞/渲染半径 r=0.0032·∛(m/ρ))
+  float cloudMass;     // 带速度星云团单粒子质量
+  float cloudDensity;  // 星云团密度
+  // test 分支: 微观粒子作用强度 / 弦张力 / 截断 / 格点 beta
+  float pkE, pkB, pAlphaS, pSigma, pkW, prConf, prWeak, latticeBeta;
+  int massSlider;      // UI 质量滑块位置 0..100 (sliderToMass)
+  int preset;          // 最近选中的预设 0..5 (-1=自定义)
+  int flags;           // PHYS_FLAG_*
+  int cloudCount;      // 多团数量
+  int nebulaN;         // 星云预设粒子数
+  int universeN;       // 宇宙预设粒子数
+  // test 分支粒子/核/格点选中参数
+  int particleN;
+  int fireSpecies;     // 选中发射种类 id
+  int fireCount, fireRU, fireRD, fireRE;
+  int nucZ, nucN, nucQ;
+  int latticeSweeps;
+  int reserved;        // 保留 (写 0)
+};
+static_assert(sizeof(PhysicsParams) == 128, "NBSV v4 物理参数块固定 128 字节");
+
+PhysicsParams default_physics_params();
+void set_save_params(const PhysicsParams& p);     // 保存前由应用层设置当前选中的物理参数
+PhysicsParams get_save_params();
+const PhysicsParams& loaded_params();             // 最近一次 v4 load_state 读到的参数
+bool last_load_had_params();                      // 最近一次读档是否带参数块 (v4=true; v1=false)
+
+// 二进制存档 (小端):
+//   v1: 魔数 NBSV + int32 版本=1 + int32 天数 + n×20B (x,y,vx,vy,m)
+//   v4: 魔数 NBSV + int32 版本=4 + int32 天数 + int32 bodyStride + int32 metaSize
+//       + metaSize 字节 PhysicsParams(128B) + n×bodyStride 天体记录
+//       main bodyStride=20 (5 float); test bodyStride=32 (含 3D/种类/色荷等)
 // 返回写入/读出的天数, 失败返回 -1
 void sim_set_days(int days);   // 主机侧把模拟天数喂给存档层
 int save_state(FILE* fp);
 int load_state(FILE* fp);
-// 最近一次 save_state 实际写出的字节数 (含 12 字节头; 失败为 0), 供存档日志/历史记录使用
+// 最近一次 save_state 实际写出的字节数 (含 v4 头+参数块 =148B 或 v1 头 12B; 失败为 0)
 long long last_save_bytes();
 
 // 测试钩子: 单独跑一次碰撞合并, 并把状态拷回主机做数值核对

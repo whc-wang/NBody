@@ -1326,21 +1326,81 @@ void merge() {
 void merge_once() { merge(); }
 
 // ---------------- 二进制存档 ----------------
-// 布局 (小端): "NBSV" | int32 版本=1 | int32 天数 | n × 5 × float32 (x,y,vx,vy,m)
+// 布局 (小端):
+//  v1: "NBSV" | int32 ver=1 | int32 days | n×20B (x,y,vx,vy,m)
+//  v4: "NBSV" | int32 ver=4 | int32 days | int32 bodyStride | int32 metaSize
+//      | PhysicsParams(128B) | n×bodyStride 天体记录
 // 天数由主机侧维护, 经 days_hint 传入以便存档记录
 static int g_days_hint = 0;
 static long long g_lastSaveBytes = 0;
+static PhysicsParams g_saveParams{};
+static bool g_saveParamsSet = false;
+static PhysicsParams g_loadedParams{};
+static bool g_loadHadParams = false;
+
 void sim_set_days(int d) { g_days_hint = d; }
 long long last_save_bytes() { return g_lastSaveBytes; }
 
+PhysicsParams default_physics_params() {
+  PhysicsParams p{};
+  p.gravity = 0.01f; p.softening = 0.03f; p.timeScale = 1.f; p.bound = 200.f;
+  p.rho = 1.f; p.cloudMass = 1.f; p.cloudDensity = 1.f;
+  p.pkE = 0.05f; p.pkB = 0.005f; p.pAlphaS = 0.05f; p.pSigma = 0.5f;
+  p.pkW = 0.0002f; p.prConf = 0.16f; p.prWeak = 0.05f; p.latticeBeta = 2.3f;
+  p.massSlider = 59; p.preset = 0; p.flags = PHYS_FLAG_AUTOSPEED;
+  p.cloudCount = 200; p.nebulaN = 6000; p.universeN = 20000;
+  p.particleN = 400; p.fireSpecies = 0; p.fireCount = 60;
+  p.fireRU = 45; p.fireRD = 30; p.fireRE = 25;
+  p.nucZ = 6; p.nucN = 6; p.nucQ = 0; p.latticeSweeps = 2; p.reserved = 0;
+  return p;
+}
+void set_save_params(const PhysicsParams& p) { g_saveParams = p; g_saveParamsSet = true; }
+PhysicsParams get_save_params() { return g_saveParamsSet ? g_saveParams : default_physics_params(); }
+const PhysicsParams& loaded_params() { return g_loadedParams; }
+bool last_load_had_params() { return g_loadHadParams; }
+
+static bool valid_physics_params(const PhysicsParams& p) {
+  auto pos = [](float v) { return std::isfinite(v) && v > 0.f; };
+  auto nonneg = [](float v) { return std::isfinite(v) && v >= 0.f; };
+  if (!pos(p.gravity) || !pos(p.softening) || !pos(p.timeScale) || !pos(p.bound) ||
+      !pos(p.rho) || !pos(p.cloudMass) || !pos(p.cloudDensity)) return false;
+  if (!nonneg(p.pkE) || !nonneg(p.pkB) || !nonneg(p.pAlphaS) || !nonneg(p.pSigma) ||
+      !nonneg(p.pkW) || !pos(p.prConf) || !pos(p.prWeak) || !pos(p.latticeBeta)) return false;
+  if (p.massSlider < 0 || p.massSlider > 100) return false;
+  if (p.preset < -1 || p.preset > 15) return false;
+  if (p.cloudCount < 1 || p.cloudCount > 1000000) return false;
+  if (p.nebulaN < 0 || p.universeN < 0 || p.nebulaN > 100000000 || p.universeN > 100000000) return false;
+  if (p.particleN < 1 || p.particleN > 100000000) return false;
+  if (p.fireSpecies < 0 || p.fireSpecies > 64) return false;
+  if (p.fireCount < 0 || p.fireCount > 100000) return false;
+  if (p.fireRU < 0 || p.fireRU > 100 || p.fireRD < 0 || p.fireRD > 100 ||
+      p.fireRE < 0 || p.fireRE > 100) return false;
+  if (p.nucZ < 1 || p.nucZ > 118 || p.nucN < 0 || p.nucN > 300 ||
+      p.nucQ < -10 || p.nucQ > 118) return false;
+  if (p.latticeSweeps < 1 || p.latticeSweeps > 1000) return false;
+  return true;
+}
+
 int save_state(FILE* fp) {
   g_lastSaveBytes = 0;
+  PhysicsParams pp = g_saveParamsSet ? g_saveParams : default_physics_params();
+  if (!g_saveParamsSet) {
+    pp.rho = g_rho;
+    if (g_lightMerge) pp.flags |= PHYS_FLAG_LIGHTMERGE;
+    else pp.flags &= ~PHYS_FLAG_LIGHTMERGE;
+  }
+  pp.reserved = 0;
+  if (!valid_physics_params(pp)) return -1;
   char magic[4] = {'N', 'B', 'S', 'V'};
-  int ver = 1, days = g_days_hint;
+  int ver = 4, days = g_days_hint, stride = 20, metaBytes = (int)sizeof(PhysicsParams);
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
-  if (g_n == 0) { g_lastSaveBytes = 12; return 0; }
+  if (fwrite(&stride, 4, 1, fp) != 1) return -1;
+  if (fwrite(&metaBytes, 4, 1, fp) != 1) return -1;
+  if (fwrite(&pp, sizeof(pp), 1, fp) != 1) return -1;
+  const long long header = 20 + (long long)sizeof(pp);
+  if (g_n == 0) { g_lastSaveBytes = header; return days; }
   std::vector<float> buf((size_t)g_n * 5);
   // 逐数组取回再交织, 避免设备端拼装
   std::vector<float> xs(g_n), ys(g_n), vxs(g_n), vys(g_n), ms(g_n);
@@ -1355,7 +1415,7 @@ int save_state(FILE* fp) {
     buf[5 * i + 4] = ms[i];
   }
   if (fwrite(buf.data(), 4, (size_t)g_n * 5, fp) != (size_t)g_n * 5) return -1;
-  g_lastSaveBytes = 12 + (long long)g_n * 20;
+  g_lastSaveBytes = header + (long long)g_n * 20;
   return days;
 }
 
@@ -1363,17 +1423,41 @@ int load_state(FILE* fp) {
   char magic[4];
   if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "NBSV", 4) != 0) return -1;
   int ver = 0, days = 0;
-  if (fread(&ver, 4, 1, fp) != 1 || ver != 1) return -1;
+  if (fread(&ver, 4, 1, fp) != 1) return -1;
   if (fread(&days, 4, 1, fp) != 1) return -1;
-  // 探长度: cur 已在 12 字节头之后, end-cur 即 body 字节数
+  const int stride = 20;
+  PhysicsParams pp{};
+  bool hadParams = false;
+  if (ver == 1) {
+    // 旧 v1: 12 字节头, 无参数块; 读档后保持当前 UI 参数不变
+  } else if (ver == 4) {
+    int st = 0, mb = 0;
+    if (fread(&st, 4, 1, fp) != 1 || fread(&mb, 4, 1, fp) != 1) return -1;
+    if (st != stride || mb < (int)sizeof(PhysicsParams)) return -1;
+    if (fread(&pp, sizeof(pp), 1, fp) != 1) return -1;
+    if (mb > (int)sizeof(pp) && fseek(fp, mb - (int)sizeof(pp), SEEK_CUR) != 0) return -1;
+    if (!valid_physics_params(pp)) return -1;
+    hadParams = true;
+  } else {
+    return -1;
+  }
+  // 探长度: cur 已在头部(+参数块)之后, end-cur 即 body 字节数
   long cur = ftell(fp);
   fseek(fp, 0, SEEK_END);
   long end = ftell(fp);
   fseek(fp, cur, SEEK_SET);
   long nbytes = end - cur;
-  if (nbytes < 0 || nbytes % 20 != 0) return -1;
-  int n = (int)(nbytes / 20);
-  if (n == 0) { g_n = 0; g_days_hint = days; return days; }
+  if (nbytes < 0 || nbytes % stride != 0) return -1;
+  int n = (int)(nbytes / stride);
+  if (n == 0) {
+    g_n = 0; g_days_hint = days;
+    if (hadParams) {
+      g_loadedParams = pp; g_loadHadParams = true;
+      g_saveParams = pp; g_saveParamsSet = true;
+      set_rho(pp.rho); set_light_merge((pp.flags & PHYS_FLAG_LIGHTMERGE) != 0);
+    } else g_loadHadParams = false;
+    return days;
+  }
   if (n > g_maxN) return -1;
   std::vector<float> buf((size_t)n * 5);
   size_t got = fread(buf.data(), 4, (size_t)n * 5, fp);
@@ -1394,6 +1478,13 @@ int load_state(FILE* fp) {
   for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
   g_days_hint = days;
+  if (hadParams) {
+    g_loadedParams = pp; g_loadHadParams = true;
+    g_saveParams = pp; g_saveParamsSet = true;
+    set_rho(pp.rho); set_light_merge((pp.flags & PHYS_FLAG_LIGHTMERGE) != 0);
+  } else {
+    g_loadHadParams = false;
+  }
   return days;
 }
 

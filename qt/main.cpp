@@ -41,6 +41,8 @@
 #include <vector>
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <cstdint>
 #include "sim.h"
 #include <csignal>
 #include <cstdlib>
@@ -224,8 +226,14 @@ struct Params {
   float viewX = 0.f, viewY = 0.f;  // 视图中心 (世界坐标), 左键拖动平移
   int massSlider = 59;   // 0..100 对数映射 2..2000
 };
+static Params* g_P = nullptr;      // 全局访问当前 Params (do_save 写入物理参数用)
+static bool g_restoringParams = false;   // 读档恢复控件时抑制预设重建等副作用
+static std::function<void(const sim::PhysicsParams&)> g_applyLoadedParams;
 
 static float sliderToMass(int t) { return 2.f * powf(10.f, (t / 100.f) * log10f(1000.f)); }
+// 引力 G: 0..100 对数映射 0.001..1 (与 UI 滑块一致)
+static float sliderToG(int t) { return powf(10.f, -3.f + t / 100.f * 3.f); }
+static int gToSlider(float g) { return (int)lroundf((log10f(std::max(1e-3f, g)) + 3.f) / 3.f * 100.f); }
 // 空间边界: 10..100000 对数映射 (跨 4 个数量级, 宇宙预设需要大边界)
 static float sliderToBound(int t) { return 10.f * powf(10000.f, t / 100.f); }
 static int boundToSlider(float b) { return (int)lroundf(logf(std::max(10.f, b) / 10.f) / logf(10000.f) * 100.f); }
@@ -1041,6 +1049,26 @@ static float g_benchZoom = 1.f;
 // fromUi: GUI 按钮触发 — 忽略 --stdout (二进制不能喷终端), 并刷新统计标签反馈
 static void do_save(const char* path, bool fromUi = false) {
   sim::sim_set_days((int)lround(g_simDays));
+  if (g_P) {
+    // 选中物理参数随 NBSV v4 存档写入 (读档时恢复)
+    sim::PhysicsParams pp = sim::default_physics_params();
+    pp.gravity = g_P->g;
+    pp.softening = g_P->eps;
+    pp.timeScale = g_P->timeScale;
+    pp.bound = g_P->bound;
+    pp.rho = g_rho;
+    pp.cloudMass = g_cloudMass;
+    pp.cloudDensity = g_cloudDensity;
+    pp.massSlider = g_P->massSlider;
+    pp.preset = (g_lastPreset >= 0) ? g_lastPreset : g_preset;
+    pp.flags = (g_P->autoSpeed ? sim::PHYS_FLAG_AUTOSPEED : 0)
+             | (g_lightmerge ? sim::PHYS_FLAG_LIGHTMERGE : 0)
+             | (g_cloudMulti ? sim::PHYS_FLAG_CLOUDMULTI : 0);
+    pp.cloudCount = g_cloudCount;
+    pp.nebulaN = g_nebulaN;
+    pp.universeN = g_universeN;
+    sim::set_save_params(pp);
+  }
   if (g_stdout && !fromUi) {
     // 二进制走 stdout; 日志行走 stderr, 避免污染数据流
     int days = sim::save_state(stdout);
@@ -1070,7 +1098,9 @@ static void do_load(FILE* fp, const char* srcDesc) {
   int days = sim::load_state(fp);
   if (days < 0) { fprintf(stderr, "LOAD %s FAILED (bad format)\n", srcDesc); fflush(stderr); return; }
   g_simDays = days;
-  fprintf(stderr, "LOAD %s ok n=%d days=%d\n", srcDesc, sim::count(), days);
+  if (sim::last_load_had_params() && g_applyLoadedParams) g_applyLoadedParams(sim::loaded_params());
+  fprintf(stderr, "LOAD %s ok n=%d days=%d params=%s\n", srcDesc, sim::count(), days,
+          sim::last_load_had_params() ? "restored" : "legacy-keep-current");
   fflush(stderr);
 }
 
@@ -1082,7 +1112,7 @@ static void print_help() {
     "  -h, --help, -?        显示本帮助\n"
     "\n窗口:\n"
     "  --no-window           无窗口模式 (只跑物理, 配合 --save/--loop-save 脚本化)\n"
-    "\n存档 (二进制 NBSV 格式):\n"
+    "\n存档 (二进制 NBSV v4 格式, 含当前选中的物理参数):\n"
     "  --save t              t 秒后自动保存到 ~/saves/nbody.save; 无窗口时保存后退出\n"
     "  --loop-save t         每隔 t 秒自动保存一次\n"
     "  --stdout              把存档内容打印到 stdout 而非写文件\n"
@@ -1249,6 +1279,7 @@ int main(int argc, char** argv) {
   }
 
   Params P;
+  g_P = &P;
   QWidget win;
   g_win = &win;
   win.setWindowTitle("N 体引力沙盘 · Qt + CUDA");
@@ -1301,7 +1332,7 @@ int main(int argc, char** argv) {
     boundV->setText(QString::number(P.bound, 'g', 4));
   };
   QObject::connect(sMass, &QSlider::valueChanged, [&](int v) { P.massSlider = v; syncLabels(); });
-  QObject::connect(sG, &QSlider::valueChanged, [&](int v) { P.g = powf(10.f, -3.f + v / 100.f * 3.f); syncLabels(); });
+  QObject::connect(sG, &QSlider::valueChanged, [&](int v) { P.g = sliderToG(v); syncLabels(); });
   QObject::connect(sTS, &QSlider::valueChanged, [&](int v) { P.timeScale = v / 100.f; syncLabels(); });
   QObject::connect(sTr, &QSlider::valueChanged, [&](int v) { P.fade = v / 100.f; syncLabels(); });
   QObject::connect(sZoom, &QSlider::valueChanged, [&](int v) {
@@ -1454,7 +1485,7 @@ int main(int argc, char** argv) {
   QObject::connect(sNeb, &QSlider::valueChanged, [&](int v) {
     g_nebulaN = (int)lroundf(sliderToNebulaN(v));
     syncNebLabel();
-    if (g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
+    if (!g_restoringParams && g_view && g_lastPreset == 3) g_view->applyPreset(3);   // 正在看星云时即时重建
   });
 
   // 宇宙预设粒子数 (独立滑块, 同对数映射; 与星云分开, 因为两者是不同模拟)
@@ -1475,7 +1506,7 @@ int main(int argc, char** argv) {
   QObject::connect(sUniv, &QSlider::valueChanged, [&](int v) {
     g_universeN = (int)lroundf(sliderToNebulaN(v));
     syncUnivLabel();
-    if (g_view && g_lastPreset == 4) g_view->applyPreset(4);   // 正在看宇宙时即时重建
+    if (!g_restoringParams && g_view && g_lastPreset == 4) g_view->applyPreset(4);   // 正在看宇宙时即时重建
   });
 
   // ---- 功能3: 带速度星云 (勾选后右键放置) ----
@@ -1533,6 +1564,56 @@ int main(int argc, char** argv) {
   auto syncVmR = [&]() { vVmR->setText(QString::number(g_cloudDensity, 'g', 3)); };
   syncVmR();
   QObject::connect(sVmR, &QSlider::valueChanged, [&](int v) { g_cloudDensity = sliderToCloudDensity(v); syncVmR(); });
+
+  // 读档恢复选中的物理参数: 同步 globals/P/sim 与各控件 (v4 存档; v1 旧档不触发)
+  g_applyLoadedParams = [&](const sim::PhysicsParams& sp) {
+    g_restoringParams = true;
+    const int preset = (sp.preset >= 0 && sp.preset <= 4) ? sp.preset : -1;
+    g_preset = preset;
+    // 预设粒子数滑块 (受 guard 保护, 不触发 applyPreset 覆盖刚载入的粒子)
+    sNeb->setValue(std::clamp(nebulaNToSlider((float)std::max(1000, sp.nebulaN)), 0, 100));
+    sUniv->setValue(std::clamp(nebulaNToSlider((float)std::max(1000, sp.universeN)), 0, 100));
+    // 基础物理参数滑块
+    sMass->setValue(std::clamp(sp.massSlider, 0, 100));
+    sG->setValue(std::clamp(gToSlider(sp.gravity), 0, 100));
+    sTS->setValue(std::clamp((int)lroundf(sp.timeScale * 100.f), 10, 300));
+    sBound->setValue(std::clamp(boundToSlider(sp.bound), 0, 100));
+    sRho->setValue(std::clamp(rhoToSlider(sp.rho), 0, 100));
+    // 复选开关 + 云团/发射参数滑块
+    cbAuto->setChecked((sp.flags & sim::PHYS_FLAG_AUTOSPEED) != 0);
+    cbLight->setChecked((sp.flags & sim::PHYS_FLAG_LIGHTMERGE) != 0);
+    cbVmMulti->setChecked((sp.flags & sim::PHYS_FLAG_CLOUDMULTI) != 0);
+    sVmCnt->setValue(std::clamp(cloudCountToSlider((float)std::max(10, sp.cloudCount)), 0, 100));
+    sVmM->setValue(std::clamp(cloudMassToSlider(std::max(0.1f, sp.cloudMass)), 0, 100));
+    sVmR->setValue(std::clamp(cloudDensityToSlider(std::max(0.01f, sp.cloudDensity)), 0, 100));
+    // 以存档精确值覆盖滑块量化/回调产生的近似值
+    P.g = sp.gravity;
+    P.eps = sp.softening;
+    P.timeScale = sp.timeScale;
+    P.bound = sp.bound;
+    P.massSlider = sp.massSlider;
+    P.autoSpeed = (sp.flags & sim::PHYS_FLAG_AUTOSPEED) != 0;
+    g_rho = sp.rho;
+    sim::set_rho(g_rho);
+    vRho->setText(QString::number(g_rho, 'g', 3));
+    g_lightmerge = (sp.flags & sim::PHYS_FLAG_LIGHTMERGE) != 0;
+    sim::set_light_merge(g_lightmerge);
+    g_cloudMulti = (sp.flags & sim::PHYS_FLAG_CLOUDMULTI) != 0;
+    g_cloudCount = sp.cloudCount;
+    g_cloudMass = sp.cloudMass;
+    g_cloudDensity = sp.cloudDensity;
+    g_nebulaN = sp.nebulaN;
+    g_universeN = sp.universeN;
+    g_preset = preset;
+    g_lastPreset = preset;
+    syncNebLabel();
+    syncUnivLabel();
+    syncVmCnt();
+    syncVmM();
+    syncVmR();
+    syncLabels();
+    g_restoringParams = false;
+  };
 
   dbg_phase("presets");
   auto* presets = new QHBoxLayout();

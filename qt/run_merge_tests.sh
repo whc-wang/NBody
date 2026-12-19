@@ -15,6 +15,7 @@ build test_merge.cu
 build test_merge_e2e.cu
 build test_merge_perf.cu
 build test_light_merge.cu
+build test_save_params.cu
 
 echo
 echo "=== 数值正确性 (GPU vs CPU 参考解) ==="
@@ -25,6 +26,9 @@ echo "=== 端到端 (经 step() 全流程) ==="
 echo
 echo "=== 轻粒子合并 (真实旋转盘) ==="
 "$OUT/test_light_merge"
+echo
+echo "=== 存档物理参数元数据 (NBSV v4) ==="
+"$OUT/test_save_params"
 echo
 echo "=== 性能 ==="
 "$OUT/test_merge_perf"

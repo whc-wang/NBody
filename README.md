@@ -24,10 +24,15 @@
 - **碰撞合并**：`dist < r_A+r_B` 判据，动量守恒合并；轻粒子默认不参与（气体行为），可开关
 - **粒子密度 ρ**：碰撞与渲染半径 `r = k·∛(m/ρ)` 同式可调
 - 引力常数 G、时间流速、拖尾长度、空间边界可调；自动限速防大位移穿透
-- **存档/读档**：二进制 NBSV 格式（魔数+版本+天数+每体 x,y,vx,vy,m float32）；
+- **存档/读档**：二进制 NBSV **v4** 格式：`魔数+版本+天数+bodyStride+metaSize+128B 物理参数块+每体记录`；
+  存档**包含当前选中的物理/模拟参数**并在读档时恢复（同步 sim 与 GUI 控件）：
+  引力 G、软化 eps、时间流速、空间边界、粒子密度 ρ、轻粒子合并、自动限速、质量滑块、
+  星云/宇宙预设粒子数、预设编号、发射团参数（质量/密度/数量/多团）；test 版另含粒子物理模式、
+  库仑/洛伦兹/强作用/弦张力/弱作用/截断、发射种类与核/反物质、SU(2) 格点 β/扫描数等。
+  旧 **v1** 存档（12B 头 + n×20B，无参数块）仍可读，此时保留当前参数；
   界面"保存"弹框输入名称，写入 `~/saves/` 下的**新文件**（重名自动加 `-1/-2` 后缀），
   左侧"保存历史"列表持久化到 `~/saves/history.json`（重启后仍在，双击打开、右键重命名/移除）；
-  存档日志与历史里的 `bytes` 取实际写出的字节数（版本相关：v1 = 12 + n×20）；
+  存档日志与历史里的 `bytes` 取实际写出的字节数（v4 main：`148 + n×20`；v4 test：`148 + n×32`；v1：`12 + n×20`）；
   "导入"按钮可读任意 `.save`；
   命令行 `--save t` / `--loop-save t` / `--stdout` / `--load-from [file]`（缺省从 stdin，支持管道链）；
   `--no-window` 无窗口模式（脚本化跑物理+存档，不写入保存历史）；`-h/--help/-?` 查看帮助
@@ -57,9 +62,24 @@ cd qt
 ./nbodyqt --no-window --loop-save 10                              # 每 10s 自动存档到 ~/saves/
 ```
 
-每次保存输出一行日志：`SAVE <路径> ok n=<天体数> days=<模拟天数> bytes=<字节>`（stderr）。
+每次保存输出一行日志：`SAVE <路径> ok n=<天体数> days=<模拟天数> bytes=<字节>`（stderr）；
+每次成功读档输出 `LOAD <来源> ok n=<天体数> days=<天数> params=restored|legacy-keep-current`。
 
-回归测试：`bash run_merge_tests.sh`（16 项数值核对 + 端到端 + 旋转盘长期行为 + 性能）。
+**NBSV v4 存档布局（小端）**：
+`"NBSV"` | `int32 ver=4` | `int32 days` | `int32 bodyStride` | `int32 metaSize=128` |
+`PhysicsParams[128B]` | `n × bodyStride`：
+- `PhysicsParams`（全部 4B 定长）：`float gravity, softening, timeScale, bound, rho, cloudMass, cloudDensity,
+  pkE, pkB, pAlphaS, pSigma, pkW, prConf, prWeak, latticeBeta`；`int massSlider, preset, flags, cloudCount,
+  nebulaN, universeN, particleN, fireSpecies, fireCount, fireRU, fireRD, fireRE, nucZ, nucN, nucQ,
+  latticeSweeps, reserved`；`flags` bit0..6 = 自动限速/轻粒子合并/多团/粒子模式/发射团/反物质/格点模式。
+- main `bodyStride=20`：`(x,y,vx,vy,m)` float32；test `bodyStride=32`：含 3D/种类/色荷等。
+- 读档校验 `bodyStride/metaSize`、参数合法性及天体长度，损坏/截断/未知版本直接拒绝；空天体存档仍写参数块
+  （main 固定 148B）。`PhysicsParams` 在 `qt/sim.h` 定义，`sim::set_save_params()` / `loaded_params()` /
+  `last_load_had_params()` 供应用层读写；main GUI 读档后由回调把值同步回滑块/复选/全局 P 与 `sim::set_rho/
+  set_light_merge`，并抑制预设滑块的即时重建副作用（`g_restoringParams`）。
+
+回归测试：`bash run_merge_tests.sh`（数值核对 + 端到端 + 旋转盘长期行为 + 存档物理参数元数据 v4/v1/损坏 +
+性能；新增 `test_save_params.cu`）。
 
 ### Web 版
 
@@ -185,8 +205,8 @@ gpu/bench.cu     独立 CUDA 基准
 - 小/中规模无额外开销（配对实测 100k 600 帧 3.01 vs 2.94ms/帧；10k 1.13 vs 1.09ms/帧；
   1M 600 帧 26.45 vs 26.29ms/帧；2M 300 帧 51.26 vs 51.13ms/帧；10M 100 帧 266.8ms/帧）。
 - 质量/正确性：`qt/run_merge_tests.sh` 全部通过；`nbodyqt --no-window --preset 3 --nebula
-  3000000 --save 1` 正常（bytes=60,000,012 = 12+3M×20）；自适应仅在 `leafMax>2048` 时触发，
-  常规场景树深不变。
+  3000000 --save 1` 正常（v4 存档 bytes=60,000,148 = 148+3M×20；旧版为 60,000,012）；自适应仅在
+  `leafMax>2048` 时触发，常规场景树深不变。
 
 ### 各部分理论下界 vs 实际表现（3M 星云，RTX 3050，2026-12-19 第二轮）
 
@@ -259,7 +279,7 @@ gpu/bench.cu     独立 CUDA 基准
 
 - 3M 2500 帧全程仍无 >150ms 帧；深度切换 L11→12@f400→13@f600→14@f1200。
 - 正确性：100k 5 步优化前后逐体坐标/速度 `max abs diff = 0`（bit-identical）；
-  `qt/run_merge_tests.sh` 全部通过；`qt/build.sh` + 3M 无窗口存档 `bytes=60,000,012` 正常。
+  `qt/run_merge_tests.sh` 全部通过；`qt/build.sh` + 3M 无窗口存档 `bytes=60,000,148`（v4）正常。
 
 ### 踩坑记录（摘自开发过程）
 
