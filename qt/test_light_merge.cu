@@ -34,6 +34,7 @@ int main() {
   }
   double m0 = 0; for (int i = 0; i < N; i++) m0 += m[i];
 
+  bool allOk = true;
   for (int light = 0; light <= 1; light++) {
     sim::clear();
     sim::set_light_merge(light == 1);
@@ -51,9 +52,9 @@ int main() {
     for (int i = 0; i < gn; i++) { sum += gm[i]; mx = std::max(mx, gm[i]); }
     printf("开关%s: %d 步后 天体 %d (原 %d)  总质量 %.1f→%.1f  最大单体 %.1f  物理 %.1f ms (%.2f ms/步)\n",
            light ? " 开" : " 关", steps, n, N, m0, sum, mx, ms, ms / steps);
-    if (std::fabs(sum - m0) > m0 * 1e-3) printf("  !! 质量不守恒\n");
+    if (std::fabs(sum - m0) > m0 * 1e-3) { printf("  !! 质量不守恒 (FAIL)\n"); allOk = false; }
     cudaEventDestroy(e0); cudaEventDestroy(e1);
   }
   sim::shutdown();
-  return 0;
+  return allOk ? 0 : 1;
 }

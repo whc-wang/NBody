@@ -4,21 +4,24 @@
 > Agent，故不标出具体 Agent）；本人（whc-wang）仅提出需求、描述期望行为并做验收测试。
 > 代码未经本人手写，质量与正确性以随附测试与实测数据为准。
 
-用鼠标"发射"质点的 N 体引力模拟器，同一物理内核的三个前端：
+用鼠标"发射"质点的 N 体引力模拟器。Qt CUDA 桌面版与 Web Rust/WASM 版是**两套独立实现**
+（不是共享同一份物理代码，默认参数与简化程度有差异，详见「三端实现差异与限制」）：
 
 | 前端 | 技术栈 | 状态 |
 |---|---|---|
 | **Qt 桌面版** (`qt/`) | Qt5 + OpenGL 3.3 + CUDA（Barnes-Hut 四叉树全 GPU 建树） | 最完整，实测 100k 粒子 164 FPS（RTX 3050） |
-| **Web 版** (根目录) | WebGL2 + Rust→WASM（CPU Barnes-Hut） | 星云 3000 粒子 ≈ 80 FPS |
-| **CUDA 基准** (`gpu/`) | 独立 bench 程序 | 渲染/物理耗时对照 |
+| **Web 版** (根目录) | WebGL2 + Rust→WASM（CPU Barnes-Hut，简化物理） | 星云 6000 粒子 ≈ 80 FPS |
+
+可复现的物理长时基准：`qt/nbody_bench.cu`（与 Qt 每帧流程一致，不含渲染/上传；见「性能要点」）。
 
 ## 功能
 
-- **发射质点**：右键/左键拖动瞄准（虚线为预测轨迹，拖得越远初速度越大）
-- **批量星云**：Shift+左键按圆撒轻粒子（气体行为，绕团心缓旋）
+- **发射质点**：拖动瞄准（虚线为预测轨迹，拖得越远初速度越大）。Qt：右键拖动瞄准/发射，左键平移；
+  Web：左键拖动瞄准/发射
+- **批量星云**：按圆撒轻粒子（气体行为，绕团心缓旋）。Qt：Shift+左键（多团模式见界面）；Web：右键或 Shift+左键
 - **星云 / 宇宙预设粒子数各自可调**：各有一个 1e3~引擎上限对数滑块（Qt 版），相互独立；
   上限按空闲显存自动估算（RTX 3050 6GB 实测 ≈1250 万），`--nebula` / `--universe` 支持 `5e6` 科学计数法写法
-- **缩放视野**：0.001×~5000×（Qt 版），渲染半径按屏幕空间钳制
+- **缩放视野**：Qt 0.001×~5000×；Web 0.1×~20×。渲染半径：Web 按屏幕空间钳制 2~25px；Qt 无屏幕半径上限
 - **预设**：双星（稳定绕转）、八字三体（Chenciner–Montgomery 周期解）、星团（旋转盘）、星云（气体盘）、
   宇宙（均匀盘 + 位移场扰动 + 哈勃膨胀，膨胀中形成纤维/团块结构）
 - **碰撞合并**：`dist < r_A+r_B` 判据，动量守恒合并；轻粒子默认不参与（气体行为），可开关
@@ -35,7 +38,8 @@
   存档日志与历史里的 `bytes` 取实际写出的字节数（v4 main：`148 + n×20`；v4 test：`148 + n×32`；v1：`12 + n×20`）；
   "导入"按钮可读任意 `.save`；
   命令行 `--save t` / `--loop-save t` / `--stdout` / `--load-from [file]`（缺省从 stdin，支持管道链）；
-  `--no-window` 无窗口模式（脚本化跑物理+存档，不写入保存历史）；`-h/--help/-?` 查看帮助
+  `--no-window` 无窗口模式（不渲染/不碰 GL，由 16ms 定时器按墙钟直接推进物理再存档，不写保存历史）；
+  `-h/--help/-?` 查看帮助
 
 ## 构建与运行
 
@@ -78,8 +82,35 @@ cd qt
   `last_load_had_params()` 供应用层读写；main GUI 读档后由回调把值同步回滑块/复选/全局 P 与 `sim::set_rho/
   set_light_merge`，并抑制预设滑块的即时重建副作用（`g_restoringParams`）。
 
-回归测试：`bash run_merge_tests.sh`（数值核对 + 端到端 + 旋转盘长期行为 + 存档物理参数元数据 v4/v1/损坏 +
-性能；新增 `test_save_params.cu`）。
+回归测试：`bash run_merge_tests.sh`（数值核对含质量/位置/速度/动量 + 端到端 + 旋转盘长期行为 +
+存档物理参数元数据 v4/v1/损坏 + 轻合并质量非零断言 + 性能守恒断言；任何断言失败退出码非零）。
+`run_merge_tests.sh` / `gpu/build.sh` / `qt/build.sh` 均自动探测 nvcc/架构并支持 `NVCC=/path ARCH=sm_89` 覆盖；
+`qt/build_test.sh` 检测源码含测试版特性，主分支运行会报错而不是伪造测试版二进制。
+
+### 2026-12-19 审查修复（仅修真实缺陷，设计取舍保留并注明）
+
+- **无窗口/ staging**：`--no-window` 不再依赖隐藏 QOpenGLWidget 的 `paintGL`，物理由主机定时器
+  `GLView::advancePhysics()` 按墙钟推进（实测 `--save 1` 天数=1、状态演化）；staging 回退新增
+  `sim::fetch_render_buffer()` 显式 D2H 交织，不再把主机指针传给写设备的 kernel；`paintGL` 在无窗口时直接返回。
+- **预览轨迹**：`sim::preview()` / JS `preview()` 增加 eps 参数并传实际预设值（不再硬编码 0.03）；
+  `g_treeValid` 在 `clear/add_bodies/remove_outside/load_state/merge` 后失效，暂停中加/删/读档后瞄准改用当前点集精确预览。
+- **建树越界**：`k_make_link` 在写入 `nF/nC` 前检查 `baseL+nNodes` 容量，超限不写节点并置溢出标志；
+  `bh_accel` 自动扩容节点数组（6N→9N 档，理论 D≤16 上界）并从头重建，扩容失败则降低树深重试；补测不再产生半成品内部节点。
+- **轻合并网格**：实现 GPU 均匀网格（AABB/rmax 统计 → head/next 原子链 → 8 邻格 claim，10⁶ 桶上限回退），
+  替换此前不可达的“虚构网格”说明与死 kernel；200k 轻粒子开关开 merge 6.3ms（原 O(N²) 不可用），
+  质量守恒断言通过。轻合并关闭时的重天体分段路径仍为 O(nH²)（nH 通常很小）。
+- **Web**：删除链接后 shader；FBO 重建清零；pointerId/pointercancel 校验；WebGL context lost/restored 处理；
+  fetch 检查 HTTP 状态；预览 30ms 节流；移除缩放联动放大边界；Rust panic 改 `unreachable` trap；
+  Rust `add_body` 去掉 0.01 质量钳制；修正 THETA2 注释（θ=1.0）；WASM 树分裂同象限多旧天体复用子节点
+  （不再覆盖槽位产生孤儿）；`preview` 传 eps。
+- **Qt 资源**：`releaseGL` 删除全部 program/VAO/VBO/FBO/texture/query；修正 `glGenQueries(4,&sFade.q)`
+  写穿 `QSlot` 结构的问题；崩溃处理器仅用 async-signal-safe `write/_exit`；`--rho` 精确值不再被滑块量化覆盖；
+  删除只写死变量 `g_fpsAccum/g_physAccum`。
+- **测试/脚本/仓库**：`test_merge.cu` 逐体比较质量+坐标+速度并验动量；`test_light_merge.cu` 失守返回非零；
+  `test_merge_perf.cu` 加数量/质量断言；移除 `gpu/` 过时 bench/结果/日志，基准改 `qt/nbody_bench.cu`；
+  `render_matrix2.sh` 不再硬编码开发机路径。
+- **保留的设计取舍**：BH θ=1 单极近似（公开误差）；墙钟步长非严格辛；`days` 以整数天存储（<1 天截为 0）；
+  Qt 星团/Web星团等默认值和 Rust 64 合并预算差异已如实文档化，未强行统一以免改变既有手感/性能。
 
 ### Web 版
 
@@ -89,15 +120,37 @@ python3 -m http.server 8823 --bind 127.0.0.1
 # 浏览器打开 http://127.0.0.1:8823/  (WASM 需 HTTP, 不能 file:// 直开)
 ```
 
+### 三端实现差异与限制（如实记录）
+
+- **参数/预设**：Qt 星团 120 个重天体、直和阈值 N≤6000、默认边界 200（星云 50）；
+  Web 星团 50 个重天体、直和阈值 64、默认边界 30（星云 8，且缩放不再联动放大边界）。
+- **物理简化**：Web 版固定 ρ=1、仅重天体合并且每步最多 64 次、无轻合并/自动限速/自适应树深/存档；
+  Qt CUDA 版含上述全部。两者都是半隐式欧拉，但步长由墙钟帧驱动，**不是严格辛积分**
+  （bt 固定步长才是辛；墙钟 dt/限速/子步取整会引入能量漂移，自动限速下更明显）。
+- **Barnes-Hut 精度**：两端均 θ=1.0、单极近似、无四极矩；公开误差量级 θ=1 时 RMS 3.8%、
+  max 49.5%（均匀盘基准）。这是性能/精度取舍，未改成高阶展开。
+- **Web 交互**：拖动瞄准预览会全遍历 480 步，已做 30ms 节流并且只在拖动时计算；WebGL 上下文丢失
+  进入暂停并提示，恢复后重建资源。
+- **Rust 后端**：`collide()` 只处理重天体且带 64 次合并预算（与 Qt 全量网格合并不一致），
+  不能期待同初值两前端逐体一致。
+
+### 可复现基准
+
+```bash
+nvcc -O3 -std=c++17 -arch=sm_86 -I qt qt/nbody_bench.cu qt/sim.cu -o qt/nbody_bench
+qt/nbody_bench 3000000 200 nebula      # 3M 星云 200 帧: avg/late20 ms/帧
+```
+（`gpu/` 下旧独立管线基准与一次性 RTX 3050 日志已删除——它们测的是重构前内核，结果无法复现。）
+
 ## 架构
 
 ```
-qt/sim.cu        CUDA 物理: 直和 (N≤6000) / GPU Barnes-Hut (Morton 排序 + CUB 基数排序建树)
-                 碰撞合并两趟算法 (claim 建链 → 按根聚合), 双精度累加器, 质量严格守恒
+qt/sim.cu        CUDA 物理: 直和 (N≤6000) / GPU Barnes-Hut (Morton 排序 + CUB 基数排序建树,
+                 节点容量守卫+自动扩容重建), 轻合并均匀网格 claim, 双精度累加器, 质量守恒
 qt/main.cpp      Qt5 + OpenGL 3.3 渲染: CUDA-GL 互操作零拷贝, 实例化点精灵, ping-pong FBO 拖尾
-physics/lib.rs   Rust no_std 物理引擎 → WASM (Web 版内核, 半隐式欧拉辛积分)
+qt/nbody_bench.cu 可复现长时物理基准 (与 Qt 帧流程一致, 无渲染)
+physics/lib.rs   Rust no_std 物理引擎 → WASM (Web 版简化内核, 半隐式欧拉)
 main.js          WebGL2 渲染 + 交互 (Web 版)
-gpu/bench.cu     独立 CUDA 基准
 ```
 
 ### 性能要点（Qt 版实测，RTX 3050，2026-12-19 第二轮优化后）

@@ -33,11 +33,15 @@ void set_preview_exact(bool on);   // true = 预览忽略 BH 树
 int max_bodies();
 
 // 发射预览轨迹: 写入内部缓冲, 返回点数; 主机指针
-int preview(float x0, float y0, float vx0, float vy0, float dt, int steps, float g);
+// eps 必须与实际 step() 的软化长度一致 (预设不同 eps 不同)
+int preview(float x0, float y0, float vx0, float vy0, float dt, int steps, float g, float eps);
 const float* preview_pts();
 
-// 把 (x, y, m) 交织写入 CUDA 映射到的 GL 缓冲 (每体 12 字节)
+// 把 (x, y, m) 交织写入 CUDA 映射到的设备指针 (interop 路径; 每体 12 字节)
 void fill_render_buffer(float* mapped, int cap);
+// staging 回退路径: 把 (x, y, m) 交织取回到主机缓冲; 返回天体数。
+// (不能把主机指针直接传给写设备的 kernel)
+int fetch_render_buffer(float* host, int cap);
 
 Stats stats();
 int count();
