@@ -1440,15 +1440,18 @@ void merge_once() { merge(); }
 //  v1: "NBSV" | int32 ver=1 | int32 days | n×20B (x,y,vx,vy,m)
 //  v4: "NBSV" | int32 ver=4 | int32 days | int32 bodyStride | int32 metaSize
 //      | PhysicsParams(128B) | n×bodyStride 天体记录
-// 天数由主机侧维护, 经 days_hint 传入以便存档记录
-static int g_days_hint = 0;
+// 天数由主机侧维护, 经 sim_set_days(double) 传入; 整数天写头部 days,
+// 小数部分写 PhysicsParams.daysFrac (微天, 兼容旧 v4 的 reserved 槽位)，读档无损恢复。
+static double g_daysValue = 0.0;
+static double g_loadedDays = 0.0;
 static long long g_lastSaveBytes = 0;
 static PhysicsParams g_saveParams{};
 static bool g_saveParamsSet = false;
 static PhysicsParams g_loadedParams{};
 static bool g_loadHadParams = false;
 
-void sim_set_days(int d) { g_days_hint = d; }
+void sim_set_days(double d) { g_daysValue = (std::isfinite(d) && d >= 0.0) ? d : 0.0; }
+double loaded_days() { return g_loadedDays; }
 long long last_save_bytes() { return g_lastSaveBytes; }
 
 PhysicsParams default_physics_params() {
@@ -1461,7 +1464,7 @@ PhysicsParams default_physics_params() {
   p.cloudCount = 200; p.nebulaN = 6000; p.universeN = 20000;
   p.particleN = 400; p.fireSpecies = 0; p.fireCount = 60;
   p.fireRU = 45; p.fireRD = 30; p.fireRE = 25;
-  p.nucZ = 6; p.nucN = 6; p.nucQ = 0; p.latticeSweeps = 2; p.reserved = 0;
+  p.nucZ = 6; p.nucN = 6; p.nucQ = 0; p.latticeSweeps = 2; p.daysFrac = 0;
   return p;
 }
 void set_save_params(const PhysicsParams& p) { g_saveParams = p; g_saveParamsSet = true; }
@@ -1488,6 +1491,7 @@ static bool valid_physics_params(const PhysicsParams& p) {
   if (p.nucZ < 1 || p.nucZ > 118 || p.nucN < 0 || p.nucN > 300 ||
       p.nucQ < -10 || p.nucQ > 118) return false;
   if (p.latticeSweeps < 1 || p.latticeSweeps > 1000) return false;
+  if (p.daysFrac < -500000 || p.daysFrac > 500000) return false;
   return true;
 }
 
@@ -1499,10 +1503,14 @@ int save_state(FILE* fp) {
     if (g_lightMerge) pp.flags |= PHYS_FLAG_LIGHTMERGE;
     else pp.flags &= ~PHYS_FLAG_LIGHTMERGE;
   }
-  pp.reserved = 0;
+  // 把精确天数拆成 整数天(头) + 微天小数(参数块兼容槽位)
+  int days = (int)floor(g_daysValue + 0.5);
+  pp.daysFrac = (int)lround((g_daysValue - (double)days) * 1e6);
+  if (pp.daysFrac < -500000) pp.daysFrac = -500000;
+  if (pp.daysFrac > 500000) pp.daysFrac = 500000;
   if (!valid_physics_params(pp)) return -1;
   char magic[4] = {'N', 'B', 'S', 'V'};
-  int ver = 4, days = g_days_hint, stride = 20, metaBytes = (int)sizeof(PhysicsParams);
+  int ver = 4, stride = 20, metaBytes = (int)sizeof(PhysicsParams);
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
@@ -1538,6 +1546,7 @@ int load_state(FILE* fp) {
   const int stride = 20;
   PhysicsParams pp{};
   bool hadParams = false;
+  double exactDays = (double)days;
   if (ver == 1) {
     // 旧 v1: 12 字节头, 无参数块; 读档后保持当前 UI 参数不变
   } else if (ver == 4) {
@@ -1547,6 +1556,7 @@ int load_state(FILE* fp) {
     if (fread(&pp, sizeof(pp), 1, fp) != 1) return -1;
     if (mb > (int)sizeof(pp) && fseek(fp, mb - (int)sizeof(pp), SEEK_CUR) != 0) return -1;
     if (!valid_physics_params(pp)) return -1;
+    exactDays = (double)days + (double)pp.daysFrac * 1e-6;
     hadParams = true;
   } else {
     return -1;
@@ -1560,7 +1570,7 @@ int load_state(FILE* fp) {
   if (nbytes < 0 || nbytes % stride != 0) return -1;
   int n = (int)(nbytes / stride);
   if (n == 0) {
-    g_n = 0; g_days_hint = days; g_treeValid = false;
+    g_n = 0; g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false;
     if (hadParams) {
       g_loadedParams = pp; g_loadHadParams = true;
       g_saveParams = pp; g_saveParamsSet = true;
@@ -1587,7 +1597,7 @@ int load_state(FILE* fp) {
   g_heavyCount = 0;
   for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
-  g_days_hint = days;
+  g_daysValue = exactDays; g_loadedDays = exactDays;
   g_treeValid = false;   // 读档替换了全部状态
   if (hadParams) {
     g_loadedParams = pp; g_loadHadParams = true;

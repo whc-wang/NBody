@@ -12,7 +12,8 @@
 | **Qt 桌面版** (`qt/`) | Qt5 + OpenGL 3.3 + CUDA（Barnes-Hut 四叉树全 GPU 建树） | 最完整，实测 100k 粒子 164 FPS（RTX 3050） |
 | **Web 版** (根目录) | WebGL2 + Rust→WASM（CPU Barnes-Hut，简化物理） | 星云 6000 粒子 ≈ 80 FPS |
 
-可复现的物理长时基准：`qt/nbody_bench.cu`（与 Qt 每帧流程一致，不含渲染/上传；见「性能要点」）。
+可复现的物理长时基准：`qt/nbody_bench.cu`（与 Qt 每帧流程一致，不含渲染/上传；`nebula` 对齐预设3
+eps=0.06/bound=50，`disk` 对齐 `--bench` 默认 eps=0.03/bound=30；见「性能要点」）。
 
 ## 功能
 
@@ -75,7 +76,9 @@ cd qt
 - `PhysicsParams`（全部 4B 定长）：`float gravity, softening, timeScale, bound, rho, cloudMass, cloudDensity,
   pkE, pkB, pAlphaS, pSigma, pkW, prConf, prWeak, latticeBeta`；`int massSlider, preset, flags, cloudCount,
   nebulaN, universeN, particleN, fireSpecies, fireCount, fireRU, fireRD, fireRE, nucZ, nucN, nucQ,
-  latticeSweeps, reserved`；`flags` bit0..6 = 自动限速/轻粒子合并/多团/粒子模式/发射团/反物质/格点模式。
+  latticeSweeps, daysFrac (旧称 reserved)`；`flags` bit0..6 = 自动限速/轻粒子合并/多团/粒子模式/发射团/反物质/格点模式。
+- **精确天数**：头部 `int32 days` 存最近整数天，`daysFrac` 存小数部分（微天，±500000 = ±0.5天）。
+  读档 `exact = days + daysFrac*1e-6` 无损恢复小数（旧 v4 `daysFrac=0` 与 v1 仍按整数天）。
 - main `bodyStride=20`：`(x,y,vx,vy,m)` float32；test `bodyStride=32`：含 3D/种类/色荷等。
 - 读档校验 `bodyStride/metaSize`、参数合法性及天体长度，损坏/截断/未知版本直接拒绝；空天体存档仍写参数块
   （main 固定 148B）。`PhysicsParams` 在 `qt/sim.h` 定义，`sim::set_save_params()` / `loaded_params()` /
@@ -83,8 +86,8 @@ cd qt
   set_light_merge`，并抑制预设滑块的即时重建副作用（`g_restoringParams`）。
 
 回归测试：`bash run_merge_tests.sh`（数值核对含质量/位置/速度/动量 + 端到端 + 旋转盘长期行为 +
-存档物理参数元数据 v4/v1/损坏 + 轻合并质量非零断言 + 性能守恒断言；任何断言失败退出码非零）。
-`run_merge_tests.sh` / `gpu/build.sh` / `qt/build.sh` 均自动探测 nvcc/架构并支持 `NVCC=/path ARCH=sm_89` 覆盖；
+存档物理参数元数据 v4/v1/损坏/小数天 + 轻合并开关区分断言 + ρ 网格容量切换 + 性能守恒断言；任何断言失败退出码非零）。
+`run_merge_tests.sh` / `qt/build.sh` 均自动探测 nvcc/架构并支持 `NVCC=/path ARCH=sm_89` 覆盖；
 `qt/build_test.sh` 检测源码含测试版特性，主分支运行会报错而不是伪造测试版二进制。
 
 ### 2026-12-19 审查修复（仅修真实缺陷，设计取舍保留并注明）
@@ -109,13 +112,36 @@ cd qt
 - **测试/脚本/仓库**：`test_merge.cu` 逐体比较质量+坐标+速度并验动量；`test_light_merge.cu` 失守返回非零；
   `test_merge_perf.cu` 加数量/质量断言；移除 `gpu/` 过时 bench/结果/日志，基准改 `qt/nbody_bench.cu`；
   `render_matrix2.sh` 不再硬编码开发机路径。
-- **保留的设计取舍**：BH θ=1 单极近似（公开误差）；墙钟步长非严格辛；`days` 以整数天存储（<1 天截为 0）；
+- **保留的设计取舍**：BH θ=1 单极近似（公开误差）；墙钟步长非严格辛；
   Qt 星团/Web星团等默认值和 Rust 64 合并预算差异已如实文档化，未强行统一以免改变既有手感/性能。
+
+### 2026-12-19 补充核查与修复（第二轮报告）
+
+逐条基于当前源码核查，只修改确认成立的问题：
+- **轻合并网格容量（报告疑越界）**：未复现/不存在。`static d_head/capHead` 中 `capHead` 是已分配
+  元素容量；`capHead < cells` 才重分配、否则旧缓冲必 ≥ 新 `cells`，且分配在 `cudaMemsetAsync`/
+  `k_grid_link`/`k_merge_claim_grid` 之前。为防回归，`test_light_merge.cu` 新增 ρ=0.05→100→0.05→100
+  序列（cells 跨数量级增长→复用→同尺寸不重分配）并校验质量/数量（`compute-sanitizer` 可复跑）。
+- **`test_light_merge.cu` 断言无区分力**：属实已修。现在除质量守恒外，断言开关关 `n==6000`、
+  开关开 `n < 0.8*6000` 且最大单体 > 开关关的 5 倍；并加入上述 ρ 网格容量回归。
+- **`sim.h` 残留测试声明**：当前 main 并未声明 `set_particle_mode/particle_mode`（仅 `PHYS_FLAG_PARTICLEMODE`
+  元数据兼容位与一处注释提到该名）；已将注释明确为“test 分支标志，main 无此模式”，避免误判可调用。
+- **天数小数截断**：属实已修。`sim_set_days(double)` + `loaded_days()`；v4 用 `daysFrac`（原 reserved，
+  微天）存小数、头 `days` 保持最近整数天；旧 v4/v1 `daysFrac=0` 兼容；GUI 读档 `g_simDays=loaded_days()`
+  保留小数；`test_save_params` 覆盖 2.375 与 1.8 往返及非法 daysFrac 拒绝。
+- **`nbody_bench.cu` eps 不一致**：属实已修。`nebula` 用 0.06（预设3），`disk`/`heavy` 用默认 0.03
+  （对齐 `--bench` 默认 Params.eps）；README 同步说明。
+- **`render_matrix2.sh` 静默空结果**：属实已修。加 `set -euo pipefail`、`nbodyqt` 可执行检查、
+  每次运行必须包含 `^BENCH` 否则非零退出，并确保锁 fd 退出清理。
+- **README 引用已删除的 `gpu/build.sh`**：属实已修，改为当前仅 `run_merge_tests.sh`/`qt/build.sh` 自动探测。
+- **Rust 9 条编译警告**：已清零（移除多余 `unsafe`、`RCNT` 下标写替代 `static_mut_refs` 迭代、
+  删除 `accel_bh` 死赋值），根 `build.sh` 加 `-D warnings` 防回归；两套独立物理实现仍如实文档化，
+  WASM 端有 `physics/test_wasm.mjs` 冒烟，不强行合并实现。
 
 ### Web 版
 
 ```bash
-./build.sh                                # 需要 rustup + wasm32-unknown-unknown 目标
+./build.sh                                # rustup + wasm32-unknown-unknown; 开启 -D warnings
 node physics/test_wasm.mjs                # WASM 冒烟: 分裂/预览 eps/质量守恒/无 NaN
 python3 -m http.server 8823 --bind 127.0.0.1
 # 浏览器打开 http://127.0.0.1:8823/  (WASM 需 HTTP, 不能 file:// 直开)

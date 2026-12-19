@@ -28,7 +28,11 @@ int main(int argc, char** argv) {
   sim::set_rho(1.0f);
 
   std::vector<float> x(N), y(N), vx(N), vy(N), m(N);
-  const float G = 0.01f, eps = 0.06f, bound = (strcmp(mode, "nebula") == 0) ? 50.f : 30.f;
+  // 与 Qt 对齐: nebula 模式对应预设 3 (eps=0.06, bound=50);
+  // disk 对应 --bench 默认 (Params.eps=0.03, bound=30); heavy 也用默认 eps=0.03。
+  const float G = 0.01f;
+  const float eps = (strcmp(mode, "nebula") == 0) ? 0.06f : 0.03f;
+  const float bound = (strcmp(mode, "nebula") == 0) ? 50.f : 30.f;
   if (!strcmp(mode, "nebula")) {
     const float MTOT = 280.f;
     struct P3 { float r, a, m; };
