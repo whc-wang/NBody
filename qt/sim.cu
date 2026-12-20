@@ -1570,7 +1570,8 @@ int load_state(FILE* fp) {
   if (nbytes < 0 || nbytes % stride != 0) return -1;
   int n = (int)(nbytes / stride);
   if (n == 0) {
-    g_n = 0; g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false;
+    g_n = 0; g_heavyCount = 0;   // 空档也重置重天体计数, 保持状态一致
+    g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false;
     if (hadParams) {
       g_loadedParams = pp; g_loadHadParams = true;
       g_saveParams = pp; g_saveParamsSet = true;
@@ -1579,23 +1580,52 @@ int load_state(FILE* fp) {
     return days;
   }
   if (n > g_maxN) return -1;
-  std::vector<float> buf((size_t)n * 5);
-  size_t got = fread(buf.data(), 4, (size_t)n * 5, fp);
-  if (got != (size_t)n * 5) return -1;
-  std::vector<float> xs(n), ys(n), vxs(n), vys(n), ms(n);
-  for (int i = 0; i < n; i++) {
-    xs[i] = buf[5 * i + 0]; ys[i] = buf[5 * i + 1];
-    vxs[i] = buf[5 * i + 2]; vys[i] = buf[5 * i + 3];
-    ms[i] = buf[5 * i + 4];
+  // 流式两趟读取: 不按 n 一次性分配主机内存 (恶意稀疏文件 n 巨大也只占固定小块),
+  // 且先全量校验数值 (finite / 质量>0 / 合理范围) 再写 GPU, 损坏档不会覆盖当前状态。
+  long bodyPos = ftell(fp);
+  if (bodyPos < 0) return -1;
+  constexpr int CHUNK = 16384;
+  auto bodyOk = [](float x, float y, float vx, float vy, float m) {
+    const float LIM = 1e12f, MMAX = 1e18f;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(vx) ||
+        !std::isfinite(vy) || !std::isfinite(m)) return false;
+    if (std::fabs(x) > LIM || std::fabs(y) > LIM || std::fabs(vx) > LIM ||
+        std::fabs(vy) > LIM || m <= 0.f || m > MMAX) return false;
+    return true;
+  };
+  std::vector<float> rec((size_t)CHUNK * stride);
+  for (int base = 0; base < n; base += CHUNK) {
+    int cnt = std::min(CHUNK, n - base);
+    size_t need = (size_t)cnt * stride;
+    if (fread(rec.data(), 1, need, fp) != need) return -1;
+    const char* rb = reinterpret_cast<const char*>(rec.data());
+    for (int k = 0; k < cnt; k++) {
+      const float* f = reinterpret_cast<const float*>(rb + (size_t)k * stride);
+      if (!bodyOk(f[0], f[1], f[2], f[3], f[4])) return -1;
+    }
+  }
+  if (fseek(fp, bodyPos, SEEK_SET) != 0) return -1;
+  std::vector<float> xs(CHUNK), ys(CHUNK), vxs(CHUNK), vys(CHUNK), ms(CHUNK);
+  int heavy = 0;
+  for (int base = 0; base < n; base += CHUNK) {
+    int cnt = std::min(CHUNK, n - base);
+    size_t need = (size_t)cnt * stride;
+    if (fread(rec.data(), 1, need, fp) != need) return -1;
+    const char* rb = reinterpret_cast<const char*>(rec.data());
+    for (int k = 0; k < cnt; k++) {
+      const float* f = reinterpret_cast<const float*>(rb + (size_t)k * stride);
+      xs[k] = f[0]; ys[k] = f[1]; vxs[k] = f[2]; vys[k] = f[3]; ms[k] = f[4];
+      if (ms[k] >= LIGHT_MASS) heavy++;
+    }
+    size_t off = (size_t)base;
+    CK(cudaMemcpy(dPX + off, xs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPY + off, ys.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVX + off, vxs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVY + off, vys.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dMS + off, ms.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
   }
   g_n = 0;   // 直接覆盖, 不复用 add_bodies 的追加语义
-  CK(cudaMemcpy(dPX, xs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dPY, ys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVX, vxs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  g_heavyCount = 0;
-  for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
+  g_heavyCount = heavy;
   g_n = n;
   g_daysValue = exactDays; g_loadedDays = exactDays;
   g_treeValid = false;   // 读档替换了全部状态

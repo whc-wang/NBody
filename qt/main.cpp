@@ -47,6 +47,23 @@
 #include <csignal>
 #include <cstdlib>
 
+// 命令行数值安全解析: 拒绝非数字/NaN/Inf/越界, 避免 lround/atoi 溢出 UB
+static bool parse_finite_double(const char* s, double& out) {
+  if (!s || !*s) return false;
+  errno = 0;
+  char* endp = nullptr;
+  double v = strtod(s, &endp);
+  if (errno == ERANGE || endp == s || *endp != '\0' || !std::isfinite(v)) return false;
+  out = v;
+  return true;
+}
+static bool parse_bounded_arg(const char* s, double lo, double hi, double& out) {
+  double v = 0;
+  if (!parse_finite_double(s, v) || v < lo || v > hi) return false;
+  out = v;
+  return true;
+}
+
 // ---- 调试: 崩溃定位 ----
 // 段错误时仅使用 async-signal-safe 的 write/_exit, 不在信号处理器里 fprintf/backtrace
 static const char* g_phase = "start";
@@ -116,6 +133,21 @@ static QString savesDir() {
   QString d = QDir::homePath() + "/saves";
   QDir().mkpath(d);
   return d;
+}
+// 历史条目路径安全校验: 仅允许存档目录内 .save 文件, 防篡改 history.json 指向任意路径
+static bool isSafeSavePath(const QString& path) {
+  if (path.isEmpty()) return false;
+  const QString dir = QDir::cleanPath(QDir(savesDir()).absolutePath());
+  const QString abs = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+  if (!abs.startsWith(dir + "/")) return false;
+  if (!abs.endsWith(".save", Qt::CaseInsensitive)) return false;
+  QFileInfo fi(abs);
+  if (fi.exists()) {
+    const QString real = fi.canonicalFilePath();
+    const QString realDir = QFileInfo(dir).canonicalFilePath();
+    if (real.isEmpty() || realDir.isEmpty() || !real.startsWith(realDir + "/")) return false;
+  }
+  return true;
 }
 // 保存到新文件: 名称消毒后作为文件名; 已存在则依次加 -1/-2… 后缀
 static QString uniqueSavePath(const QString& baseName) {
@@ -323,7 +355,7 @@ static void loadHistoryFromDisk() {
     e.n = o["n"].toInt();
     e.time = o["time"].toString();
     e.msec = (qint64)o["msec"].toDouble();
-    if (!e.path.isEmpty()) g_saveHistory.push_back(e);
+    if (!e.path.isEmpty() && isSafeSavePath(e.path)) g_saveHistory.push_back(e);
   }
   std::stable_sort(g_saveHistory.begin(), g_saveHistory.end(),
       [](const SaveEntry& a, const SaveEntry& b) { return a.msec > b.msec; });
@@ -1107,15 +1139,21 @@ static void do_save(const char* path, bool fromUi = false) {
   QString defPath = savesDir() + "/nbody.save";
   QByteArray pbuf = (path && *path) ? QByteArray(path) : defPath.toUtf8();
   const char* p = pbuf.constData();
-  FILE* fp = fopen(p, "wb");
-  if (!fp) { fprintf(stderr, "SAVE %s FAILED (cannot open)\n", p); fflush(stderr); return; }
+  // 原子保存: 同目录临时文件写完并 flush/close 成功后再 rename 覆盖, 防中断/并发损坏目标档
+  QByteArray tmp = pbuf + ".tmp." + QByteArray::number((qlonglong)getpid());
+  FILE* fp = fopen(tmp.constData(), "wb");
+  if (!fp) { fprintf(stderr, "SAVE %s FAILED (cannot open tmp)\n", p); fflush(stderr); return; }
   int days = sim::save_state(fp);
   long bytes = days >= 0 ? (long)sim::last_save_bytes() : 0L;
-  fclose(fp);
-  fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, days >= 0 ? "ok" : "FAILED",
+  bool ioOk = (fflush(fp) == 0);
+  if (fclose(fp) != 0) ioOk = false;
+  bool ok = days >= 0 && ioOk;
+  if (ok && rename(tmp.constData(), p) != 0) ok = false;
+  if (!ok) { std::remove(tmp.constData()); days = -1; bytes = 0; }
+  fprintf(stderr, "SAVE %s %s n=%d days=%d bytes=%ld\n", p, ok ? "ok" : "FAILED",
           sim::count(), (int)lround(g_simDays), bytes);
   fflush(stderr);
-  if (days >= 0 && !g_nowindow) recordSave(QString::fromUtf8(p), bytes, sim::count());   // 仅 GUI 记入历史 (CLI 不污染)
+  if (ok && !g_nowindow) recordSave(QString::fromUtf8(p), bytes, sim::count());   // 仅 GUI 记入历史 (CLI 不污染)
 }
 
 // 从已打开的流读档; srcDesc 仅用于日志
@@ -1220,15 +1258,33 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--nophys")) g_nophys = true;
     if (!strcmp(argv[i], "--png") && i + 1 < argc) g_png = argv[++i];
     if (!strcmp(argv[i], "--preset") && i + 1 < argc) g_preset = atoi(argv[i+1]);
-    if (!strcmp(argv[i], "--add") && i + 1 < argc) g_addN = atoi(argv[i+1]);
+    if (!strcmp(argv[i], "--add") && i + 1 < argc) {
+      double v = 0;
+      if (!parse_bounded_arg(argv[i+1], 0.0, 1.0e8, v)) {
+        fprintf(stderr, "error: --add N 需为 [0, 1e8] 内有限整数\n"); return 1;
+      }
+      g_addN = (int)llround(v);
+    }
     if (!strcmp(argv[i], "--prevexact")) g_prevexact = true;
     if (!strcmp(argv[i], "--invert-wheel")) g_invertwheel = true;
     if (!strcmp(argv[i], "--invert-pan")) g_invertpan = true;
     if (!strcmp(argv[i], "--no-autospeed")) g_noautospeed = true;
     if (!strcmp(argv[i], "--light-merge")) g_lightmerge = true;
     if (!strcmp(argv[i], "--rho") && i + 1 < argc) g_rho = (float)atof(argv[i+1]);
-    if (!strcmp(argv[i], "--nebula") && i + 1 < argc) g_nebulaN = (int)lround(atof(argv[i+1]));   // 支持 1e7 科学计数法
-    if (!strcmp(argv[i], "--universe") && i + 1 < argc) g_universeN = (int)lround(atof(argv[i+1])); // 宇宙预设粒子数
+    if (!strcmp(argv[i], "--nebula") && i + 1 < argc) {
+      double v = 0;
+      if (!parse_bounded_arg(argv[i+1], 0.0, 1.0e9, v)) {
+        fprintf(stderr, "error: --nebula N 数值非法或过大\n"); return 1;
+      }
+      g_nebulaN = (int)llround(v);   // 支持 1e7 科学计数法, 先校验范围防 lround 溢出
+    }
+    if (!strcmp(argv[i], "--universe") && i + 1 < argc) {
+      double v = 0;
+      if (!parse_bounded_arg(argv[i+1], 0.0, 1.0e9, v)) {
+        fprintf(stderr, "error: --universe N 数值非法或过大\n"); return 1;
+      }
+      g_universeN = (int)llround(v); // 宇宙预设粒子数
+    }
     if (!strcmp(argv[i], "--no-window")) g_nowindow = true;
     if (!strcmp(argv[i], "--save") && i + 1 < argc) g_saveAt = atof(argv[i+1]);
     if (!strcmp(argv[i], "--loop-save") && i + 1 < argc) g_loopSave = atof(argv[i+1]);
@@ -1271,25 +1327,50 @@ int main(int argc, char** argv) {
         int fd = fileno(stdin);
         int fl = fcntl(fd, F_GETFL, 0);
         fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-        std::vector<char> buf;
-        bool eof = false;
-        for (int waitMs = 0; waitMs < 5000 && !eof; waitMs += 20) {
-          fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
-          struct timeval tv {0, 20000};
-          if (select(fd + 1, &rf, nullptr, nullptr, &tv) <= 0) continue;
-          char tmp[65536];
-          ssize_t got = read(fd, tmp, sizeof(tmp));
-          if (got > 0) buf.insert(buf.end(), tmp, tmp + got);
-          else if (got == 0) eof = true;
-        }
-        fcntl(fd, F_SETFL, fl);
-        if (buf.empty()) {
-          fprintf(stderr, "LOAD stdin FAILED (no data within 5s)\n"); fflush(stderr);
+        // 不再在内存里无限累积 stdin: 分块直写临时文件, 并限制总字节数 (<= 当前引擎容量对应 main stride20 存档)
+        FILE* tf = tmpfile();
+        if (!tf) {
+          fcntl(fd, F_SETFL, fl);
+          fprintf(stderr, "LOAD stdin FAILED (tmpfile)\n"); fflush(stderr);
           g_loadFailed = true;
         } else {
-          FILE* tf = tmpfile();
-          if (!tf) { fprintf(stderr, "LOAD stdin FAILED (tmpfile)\n"); fflush(stderr); g_loadFailed = true; }
-          else { fwrite(buf.data(), 1, buf.size(), tf); rewind(tf); do_load(tf, "stdin"); fclose(tf); }
+          const long long maxBytes = 148LL + (long long)sim::max_bodies() * 20LL + 64LL;
+          long long total = 0;
+          bool eof = false, tooBig = false, ioErr = false;
+          for (int waitMs = 0; waitMs < 5000 && !eof && !tooBig && !ioErr; waitMs += 20) {
+            fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
+            struct timeval tv {0, 20000};
+            if (select(fd + 1, &rf, nullptr, nullptr, &tv) <= 0) continue;
+            char tmp[65536];
+            ssize_t got = read(fd, tmp, sizeof(tmp));
+            if (got > 0) {
+              if (total + (long long)got > maxBytes) { tooBig = true; break; }
+              if (fwrite(tmp, 1, (size_t)got, tf) != (size_t)got) { ioErr = true; break; }
+              total += got;
+            } else if (got == 0) {
+              eof = true;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+              ioErr = true;
+            }
+          }
+          fcntl(fd, F_SETFL, fl);
+          if (tooBig) {
+            fprintf(stderr, "LOAD stdin FAILED (input exceeds %lld bytes limit)\n", maxBytes); fflush(stderr);
+            g_loadFailed = true;
+            fclose(tf);
+          } else if (ioErr) {
+            fprintf(stderr, "LOAD stdin FAILED (I/O error)\n"); fflush(stderr);
+            g_loadFailed = true;
+            fclose(tf);
+          } else if (total == 0) {
+            fprintf(stderr, "LOAD stdin FAILED (no data within 5s)\n"); fflush(stderr);
+            g_loadFailed = true;
+            fclose(tf);
+          } else {
+            rewind(tf);
+            do_load(tf, "stdin");
+            fclose(tf);
+          }
         }
       } else {
         FILE* fp = fopen(g_loadFrom, "rb");
@@ -1683,6 +1764,10 @@ int main(int argc, char** argv) {
   auto openEntry = [](int idx) {
     if (idx < 0 || idx >= (int)g_saveHistory.size()) return;
     const SaveEntry& e = g_saveHistory[idx];
+    if (!isSafeSavePath(e.path)) {
+      if (g_stats) g_stats->setText(QString::fromUtf8("打开失败: 路径不在存档目录"));
+      return;
+    }
     FILE* fp = fopen(e.path.toUtf8().constData(), "rb");
     if (!fp) {
       if (g_stats) g_stats->setText(QString::fromUtf8("打开失败: 文件不存在 (%1)").arg(e.name));
@@ -1767,13 +1852,20 @@ int main(int argc, char** argv) {
     dbg_phase("applyPreset");
     view->applyPreset(g_preset);
     if (g_addN > 0) {
-      std::vector<float> x, y, vx, vy, m;
-      for (int i = 0; i < g_addN; i++) {
-        double a = urand() * 6.283185, rr = 0.25 + 0.65 * sqrt(urand());
-        x.push_back((float)(rr * cos(a))); y.push_back((float)(rr * sin(a)));
-        vx.push_back(0); vy.push_back(0); m.push_back(0.4f + 1.6f * (float)urand());
+      // 分块生成并受引擎剩余容量钳制: 大 N 不再一次性分配 5×N×4B 主机内存/ bad_alloc
+      const int room = std::max(0, sim::max_bodies() - sim::count());
+      const int addN = std::min(g_addN, room);
+      constexpr int CH = 65536;
+      std::vector<float> x(CH), y(CH), vx(CH), vy(CH), m(CH);
+      for (int base = 0; base < addN; base += CH) {
+        int cnt = std::min(CH, addN - base);
+        for (int i = 0; i < cnt; i++) {
+          double a = urand() * 6.283185, rr = 0.25 + 0.65 * sqrt(urand());
+          x[i] = (float)(rr * cos(a)); y[i] = (float)(rr * sin(a));
+          vx[i] = 0; vy[i] = 0; m[i] = 0.4f + 1.6f * (float)urand();
+        }
+        sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), cnt);
       }
-      sim::add_bodies(x.data(), y.data(), vx.data(), vy.data(), m.data(), g_addN);
     }
     if (g_png) QTimer::singleShot(1500, [view]() {
       QImage img = view->grabFramebuffer();

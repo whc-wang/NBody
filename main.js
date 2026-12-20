@@ -1,5 +1,15 @@
 'use strict';
 
+// 顶层错误只在界面显示通用提示, 详细信息仅写入控制台, 不把内部路径/堆栈写入 DOM
+window.addEventListener('error', e => {
+  console.error('script error:', e.message, e.filename, e.lineno);
+  const el = document.getElementById('nogl');
+  if (el) {
+    el.textContent = '脚本运行错误，请打开浏览器控制台查看详情。';
+    el.style.display = 'flex';
+  }
+});
+
 const MAX_BODIES = 8192;   // 与 wasm 侧 CAP 一致
 
 /* ================= 基础 ================= */
@@ -192,8 +202,8 @@ gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
 let W = null;          // wasm 导出
 let px, py, ms, pb;    // 内存视图
 async function loadWasm() {
-  const res = await fetch('wasm/nbody.wasm');
-  if (!res.ok) throw new Error(`HTTP ${res.status} 加载 wasm/nbody.wasm 失败`);
+  const res = await fetch('wasm/nbody.wasm', { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const { instance } = await WebAssembly.instantiateStreaming(res);
   const e = instance.exports;
   const mem = e.memory.buffer;
@@ -652,12 +662,13 @@ function frame(now) {
 }
 
 /* ================= 启动 ================= */
-window.__dbg = { W: () => W, S, canvas };   // 调试: 受控实验用
+// 不再把内部引擎/状态挂到 window.__dbg, 避免同源 XSS 直接操纵引擎
 loadWasm().then(() => {
   syncUI();
   presetBinary();
   requestAnimationFrame(frame);
 }).catch(err => {
-  document.getElementById('nogl').textContent = '加载失败: ' + err.message;
+  console.error('wasm load failed:', err);
+  document.getElementById('nogl').textContent = '加载失败，请确认 wasm/nbody.wasm 已构建并由本地 HTTP 服务提供。';
   document.getElementById('nogl').style.display = 'flex';
 });

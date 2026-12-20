@@ -11,9 +11,9 @@ for (let i = 0; i < 100; i++)
 if (e.count() !== 100) fail('count after add');
 const msBefore = Array.from(f32(e.ms_ptr(), 100));
 if (Math.abs(msBefore.reduce((a, b) => a + b, 0) - 100) > 1e-3) fail('initial mass');
-// preview 新签名带 eps 参数
-const np = e.preview(0, 0, 0.1, 0, 0, 0, 1 / 60, 10, 0.01, 0.06);
-if (!(np > 0 && np <= 480)) fail('preview points');
+// preview 新签名: (x0,y0,vx0,vy0,m,dt,steps,g,eps) — 注意参数顺序, 真实走 10 步积分
+const np = e.preview(0, 0, 0.1, 0, 0, 1 / 60, 10, 0.01, 0.06);
+if (np !== 11) fail('preview points=' + np);
 // 负/微小质量不得被静默钳制 (与 Qt 行为对齐)
 e.clear_bodies(); e.add_body(0, 0, 0, 0, 0.001);
 if (Math.abs(f32(e.ms_ptr(), 1)[0] - 0.001) > 1e-6) fail('add_body mass clamp');
