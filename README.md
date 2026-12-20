@@ -153,8 +153,9 @@ cd qt
   临时文件，并限制总量 `148 + max_bodies×20 + 64` 字节，超限/IO 错/无数据均报错退出。
 - **Web 部署加固**：`index.html` 增加最小权限 CSP（`script-src 'self' 'wasm-unsafe-eval'`，
   禁止内联脚本/外部连接/object）；移除内联调试脚本与 `window.__dbg`；顶层/加载错误界面仅显示
-  通用提示，详细信息只写控制台。`main.js` 语法检查通过。（动态重建的 wasm 仍建议公网部署时
-  由服务端加 SRI/HTTPS/响应头；本地无构建产物固定哈希，不写死 SRI。）
+  通用提示，详细信息只写控制台。`build.sh` 同时生成 `wasm/nbody.wasm.sha384`，`main.js` 用
+  SubtleCrypto 校验 SHA-384 后才实例化 wasm（localhost/HTTPS 安全上下文）；公网部署仍建议 HTTPS
+  与响应头固定该清单/资源。
 - **CLI 数值解析**：`--nebula/--universe` 先 `strtod` 校验有限与范围再 `llround`（杜绝 `lround`
   整数溢出 UB）；`--add` 校验 `[0,1e8]` 并分块生成、受引擎剩余容量钳制，不再一次性大分配
   `bad_alloc`。
