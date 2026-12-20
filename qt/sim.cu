@@ -1837,44 +1837,75 @@ int load_state(FILE* fp) {
       g_loadHadParams = false;
     }
   };
-  if (n == 0) { g_n = 0; g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false; applyParams(); return days; }
+  if (n == 0) { g_n = 0; g_heavyCount = 0; g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false; applyParams(); return days; }
   if (n > g_maxN) return -1;
-  std::vector<char> rec((size_t)n * stride);
-  if (fread(rec.data(), 1, (size_t)n * stride, fp) != (size_t)n * stride) return -1;
-  std::vector<float> xs(n), ys(n), zs(n, 0.f), vxs(n), vys(n), vzs(n, 0.f), ms(n);
-  std::vector<int> sps(n, 0);
-  for (int i = 0; i < n; i++) {
-    const char* p = rec.data() + (size_t)stride * i;
+  // 流式两趟读取 (支持旧 v1/v2/v3 与 v4 stride20/32): 主机内存固定 CHUNK 级, 先全量
+  // 数值校验再写 GPU; 恶意稀疏文件/NaN/Inf/负质量在首块即拒绝且不覆盖当前状态。
+  long bodyPos = ftell(fp);
+  if (bodyPos < 0) return -1;
+  constexpr int CHUNK = 16384;
+  auto parseRec = [&](const char* p, float& ox, float& oy, float& oz,
+                      float& ovx, float& ovy, float& ovz, float& om, int& osp) -> bool {
     const float* f = reinterpret_cast<const float*>(p);
+    oz = 0.f; ovz = 0.f; osp = 0;
     if (bodyKind == 3) {
-      xs[i] = f[0]; ys[i] = f[1]; zs[i] = f[2];
-      vxs[i] = f[3]; vys[i] = f[4]; vzs[i] = f[5]; ms[i] = f[6];
-      sps[i] = *reinterpret_cast<const int*>(p + 28);
+      ox = f[0]; oy = f[1]; oz = f[2];
+      ovx = f[3]; ovy = f[4]; ovz = f[5]; om = f[6];
+      osp = *reinterpret_cast<const int*>(p + 28);
     } else if (bodyKind == 2) {
-      xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
-      sps[i] = *reinterpret_cast<const int*>(p + 20);
+      ox = f[0]; oy = f[1]; ovx = f[2]; ovy = f[3]; om = f[4];
+      osp = *reinterpret_cast<const int*>(p + 20);
     } else {  // v1 / main v4 stride20
-      xs[i] = f[0]; ys[i] = f[1]; vxs[i] = f[2]; vys[i] = f[3]; ms[i] = f[4];
+      ox = f[0]; oy = f[1]; ovx = f[2]; ovy = f[3]; om = f[4];
+    }
+    const float LIM = 1e12f, MMAX = 1e18f;
+    if (!std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz) ||
+        !std::isfinite(ovx) || !std::isfinite(ovy) || !std::isfinite(ovz) ||
+        !std::isfinite(om)) return false;
+    if (std::fabs(ox) > LIM || std::fabs(oy) > LIM || std::fabs(oz) > LIM ||
+        std::fabs(ovx) > LIM || std::fabs(ovy) > LIM || std::fabs(ovz) > LIM ||
+        om <= 0.f || om > MMAX) return false;
+    return true;
+  };
+  std::vector<char> rec((size_t)CHUNK * stride);
+  for (int base = 0; base < n; base += CHUNK) {
+    int cnt = std::min(CHUNK, n - base);
+    size_t need = (size_t)cnt * stride;
+    if (fread(rec.data(), 1, need, fp) != need) return -1;
+    for (int k = 0; k < cnt; k++) {
+      float x0, y0, z0, vx0, vy0, vz0, m0; int sp0;
+      if (!parseRec(rec.data() + (size_t)k * stride, x0, y0, z0, vx0, vy0, vz0, m0, sp0)) return -1;
     }
   }
-  g_n = 0;
-  CK(cudaMemcpy(dPX, xs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dPY, ys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dPZ, zs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVX, vxs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVY, vys.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dVZ, vzs.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dMS, ms.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dSP, sps.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-  // 色荷不存盘: 按夸克出现顺序循环赋 0/1/2 (合法的色单态着色), 非夸克 -1
-  {
-    std::vector<int> cols(n, -1);
-    int q = 0;
-    for (int i = 0; i < n; i++) if (sps[i] == 0 || sps[i] == 1) cols[i] = (q++) % 3;
-    CK(cudaMemcpy(dColor, cols.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
+  if (fseek(fp, bodyPos, SEEK_SET) != 0) return -1;
+  std::vector<float> xs(CHUNK), ys(CHUNK), zs(CHUNK), vxs(CHUNK), vys(CHUNK), vzs(CHUNK), ms(CHUNK);
+  std::vector<int> sps(CHUNK), cols(CHUNK);
+  int heavy = 0, qcol = 0;
+  for (int base = 0; base < n; base += CHUNK) {
+    int cnt = std::min(CHUNK, n - base);
+    size_t need = (size_t)cnt * stride;
+    if (fread(rec.data(), 1, need, fp) != need) return -1;
+    for (int k = 0; k < cnt; k++) {
+      if (!parseRec(rec.data() + (size_t)k * stride, xs[k], ys[k], zs[k],
+                    vxs[k], vys[k], vzs[k], ms[k], sps[k])) return -1;
+      if (ms[k] >= LIGHT_MASS) heavy++;
+      // 色荷不存盘: 按夸克出现顺序循环赋 0/1/2 (合法的色单态着色), 非夸克 -1
+      if (sps[k] == 0 || sps[k] == 1) cols[k] = (qcol++) % 3;
+      else cols[k] = -1;
+    }
+    size_t off = (size_t)base;
+    CK(cudaMemcpy(dPX + off, xs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPY + off, ys.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dPZ + off, zs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVX + off, vxs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVY + off, vys.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dVZ + off, vzs.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dMS + off, ms.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dSP + off, sps.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dColor + off, cols.data(), (size_t)cnt * 4, cudaMemcpyHostToDevice));
   }
-  g_heavyCount = 0;
-  for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
+  g_n = 0;
+  g_heavyCount = heavy;
   g_n = n;
   g_daysValue = exactDays; g_loadedDays = exactDays;
   g_treeValid = false;   // 读档替换了全部状态

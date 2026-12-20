@@ -3,6 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<!-- 静态本地演示最小权限策略: 仅同源脚本与 wasm 执行, 禁止内联脚本/外部连接/对象嵌入 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>N 体引力沙盘 · WebGL2 + WASM</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -119,14 +121,6 @@
 <div id="nogl">当前浏览器不支持 WebGL2，无法运行本演示。</div>
 <div id="toast"></div>
 
-<script>
-  // 调试: 把顶层错误显示出来 (排查完可移除)
-  window.addEventListener('error', e => {
-    const el = document.getElementById('nogl');
-    el.textContent = '脚本错误: ' + e.message + ' @' + (e.filename||'') + ':' + e.lineno;
-    el.style.display = 'flex';
-  });
-</script>
-<script src="main.js?v=20"></script>
+<script src="main.js?v=21"></script>
 </body>
 </html>

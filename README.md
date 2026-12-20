@@ -140,6 +140,33 @@ cd qt
   删除 `accel_bh` 死赋值），根 `build.sh` 加 `-D warnings` 防回归；两套独立物理实现仍如实文档化，
   WASM 端有 `physics/test_wasm.mjs` 冒烟，不强行合并实现。
 
+### 2026-12-20 安全审计修复（22 文件审查报告核实）
+
+- **WASM 四叉树越界写（中危，属实）**：`make_child` 原先无容量检查，内部节点下降两处调用点
+  （`insert_body`）可在 `TN == NODE_CAP` 时写越界到 `NCX/NYC`。现在 `make_child` 内统一检查
+  `TN >= NODE_CAP`，返回哨兵并置 `TREE_OVERFLOW`；建树中止，`step` 自动回退精确 O(N²) 直和，
+  不产生越界且物理结果正确；所有调用点处理哨兵。用临时 `NODE_CAP=16` 强触发树满路径验证
+  （200 体步进无 NaN、质量 200 守恒）。
+- **存档加载内存耗尽（中危，属实）**：`load_state` 不再先分配 `n×(20/32)B + n×5×4B`；改为
+  **固定 16k 体分块两趟读取**（先流式校验全部天体数值，再流式上传 GPU），峰值主机内存
+  O(CHUNK) 与 n 无关；恶意稀疏文件（0 质量空洞/NaN/Inf/负质量/超范围）在首块即被拒绝，
+  不覆盖当前状态。测试新增零/负/NaN/Inf 质量与 Inf/NaN 坐标拒绝。
+- **`--load-from` stdin 无限缓冲（中危，属实）**：不再把 stdin 累积进 `std::vector`；分块直写
+  临时文件，并限制总量 `148 + max_bodies×20 + 64` 字节，超限/IO 错/无数据均报错退出。
+- **Web 部署加固**：`index.html` 增加最小权限 CSP（`script-src 'self' 'wasm-unsafe-eval'`，
+  禁止内联脚本/外部连接/object）；移除内联调试脚本与 `window.__dbg`；顶层/加载错误界面仅显示
+  通用提示，详细信息只写控制台。`main.js` 语法检查通过。（动态重建的 wasm 仍建议公网部署时
+  由服务端加 SRI/HTTPS/响应头；本地无构建产物固定哈希，不写死 SRI。）
+- **CLI 数值解析**：`--nebula/--universe` 先 `strtod` 校验有限与范围再 `llround`（杜绝 `lround`
+  整数溢出 UB）；`--add` 校验 `[0,1e8]` 并分块生成、受引擎剩余容量钳制，不再一次性大分配
+  `bad_alloc`。
+- **历史路径**：`history.json` 读入与双击打开均校验路径位于 `~/saves/` 且为 `.save`（含符号链接
+  canonical 检查），篡改的任意路径被忽略/拒绝。
+- **空档与原子保存**：`load_state` 空档重置 `g_heavyCount=0`；`do_save` 改为同目录临时文件
+  `fflush/fclose` 成功后 `rename` 原子替换，失败清理临时文件且不写历史。
+- **非漏洞附注**：`physics/test_wasm.mjs` preview 参数错位已修正为 9 参数
+  `(x,y,vx,vy,m,dt,steps,g,eps)` 并断言真实 10 步输出 11 个点；信号处理器保留为调试定位用。
+
 ### Web 版
 
 ```bash

@@ -169,6 +169,22 @@ int main() {
     q.daysFrac = 999999; memcpy(b.data() + 20, &q, sizeof(q));
     if (badCase(b, "invalid daysFrac accepted")) return 1;
   }
+  // 天体记录数值校验: 零/负/NaN 质量与 Inf/NaN 坐标必须拒绝 (防 NaN 注入与稀疏零洞)
+  {
+    const size_t body0 = 20 + sizeof(sim::PhysicsParams);
+    const size_t massOff = (h.stride == 32) ? 24 : 16;
+    auto mutateBody = [&](size_t off, float val, const char* msg) -> int {
+      auto b = bytes;
+      memcpy(b.data() + body0 + off, &val, 4);
+      return badCase(b, msg);
+    };
+    if (mutateBody(massOff, 0.f, "zero mass accepted")) return 1;
+    if (mutateBody(massOff, -1.f, "negative mass accepted")) return 1;
+    if (mutateBody(massOff, std::nanf(""), "NaN mass accepted")) return 1;
+    if (mutateBody(massOff, INFINITY, "Inf mass accepted")) return 1;
+    if (mutateBody(0, INFINITY, "Inf x accepted")) return 1;
+    if (mutateBody(8, std::nanf(""), "NaN vx accepted")) return 1;
+  }
 
   // 小数天数往返: 旧版截断为整数天永久丢失小数; 现用 daysFrac 微天无损恢复
   {

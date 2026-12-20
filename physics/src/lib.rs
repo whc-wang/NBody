@@ -33,6 +33,7 @@ const LIGHT_MASS: f32 = 2.0;   // 轻粒子阈值 (不合并, 气体行为)
 const TSTRIDE: usize = 8;
 
 static mut TN: usize = 0;
+static mut TREE_OVERFLOW: bool = false; // 节点数触及 NODE_CAP 时中止建树, 改走精确直和回退
 static mut NT: [f32; NODE_CAP * TSTRIDE] = [0.0; NODE_CAP * TSTRIDE];
 static mut NCX: [f32; NODE_CAP] = [0.0; NODE_CAP]; // 节点中心 (冷, 仅插入用)
 static mut NYC: [f32; NODE_CAP] = [0.0; NODE_CAP]; // 节点中心 (冷, 仅插入用)
@@ -222,6 +223,12 @@ unsafe fn quadrant(node: usize, x: f32, y: f32) -> usize {
 // 在 node 的 q 象限创建子节点, 返回其索引
 #[inline(always)]
 unsafe fn make_child(node: usize, q: usize) -> usize {
+    // 容量护栏: 任何调用路径 (分裂/内部下降) 都不得越过 NODE_CAP 写 NT/NCX/NYC。
+    // 返回 usize::MAX 表示树满; build_tree 置 TREE_OVERFLOW, step 改走精确直和。
+    if TN >= NODE_CAP {
+        TREE_OVERFLOW = true;
+        return usize::MAX;
+    }
     let b = node * TSTRIDE;
     let nn = TN;
     TN += 1;
@@ -310,6 +317,7 @@ unsafe fn morton_sort(n: usize) {
 
 // 插入一个天体 (沿途累计质量与质心和)
 unsafe fn insert_body(i: usize) {
+    if TREE_OVERFLOW { return; }
     let mi = MS[i];
     let xi = PX[i];
     let yi = PY[i];
@@ -352,6 +360,7 @@ unsafe fn insert_body(i: usize) {
                 let slot = b + 4 + qj;
                 let old_child = NT[slot] as i32;
                 let cj = if old_child == 0 { make_child(node, qj) } else { (old_child - 1) as usize };
+                if cj == usize::MAX { return; }
                 let cb = cj * TSTRIDE;
                 let cur_head = NT[cb + 4] as i32;
                 if cur_head == 0 {
@@ -372,13 +381,21 @@ unsafe fn insert_body(i: usize) {
             // 继续 loop: i 沿内部节点路径下降 (空叶分支会累计 i 到子节点)
             let q = quadrant(node, xi, yi);
             let cc = NT[b + 4 + q] as i32;
-            node = if cc == 0 { make_child(node, q) } else { (cc - 1) as usize };
+            node = if cc == 0 {
+                let c = make_child(node, q);
+                if c == usize::MAX { return; }
+                c
+            } else { (cc - 1) as usize };
             depth += 1;
         } else {
-            // 内部节点: 下降
+            // 内部节点: 下降 (容量由 make_child 内部统一检查)
             let q = quadrant(node, xi, yi);
             let cc = NT[b + 4 + q] as i32;
-            node = if cc == 0 { make_child(node, q) } else { (cc - 1) as usize };
+            node = if cc == 0 {
+                let c = make_child(node, q);
+                if c == usize::MAX { return; }
+                c
+            } else { (cc - 1) as usize };
             depth += 1;
         }
     }
@@ -401,6 +418,7 @@ unsafe fn build_tree() {
         i += 1;
     }
     TN = 1;
+    TREE_OVERFLOW = false;
     for k in 0..TSTRIDE { NT[k] = 0.0; }
     NCX[0] = (xmin + xmax) * 0.5;
     NYC[0] = (ymin + ymax) * 0.5;
@@ -408,10 +426,11 @@ unsafe fn build_tree() {
     // Morton 排序后按 Z 序插入 (空间相邻的天体 → 节点分配相邻)
     morton_sort(n);
     i = 0;
-    while i < n {
+    while i < n && !TREE_OVERFLOW {
         insert_body(SORD[i] as usize);
         i += 1;
     }
+    if TREE_OVERFLOW { return; }   // 树满: 不归一化残缺树, step 改走直和
     // 质心归一化 (热循环里省去除法)
     i = 0;
     while i < TN {
@@ -584,11 +603,36 @@ pub extern "C" fn step(dt: f32, g: f32, eps: f32) {
         } else {
             // Barnes-Hut O(N log N): 大量粒子时使用
             build_tree();
-            while i < n {
-                let (ax, ay) = accel_bh(i, g, e2);
-                AXS[i] = ax;
-                AYS[i] = ay;
-                i += 1;
+            if TREE_OVERFLOW {
+                // 节点数组满 (极端聚类/棋盘分布): 回退精确 O(N²), 保证不越界且物理正确
+                while i < n {
+                    let mut ax = 0.0;
+                    let mut ay = 0.0;
+                    let xi = PX[i];
+                    let yi = PY[i];
+                    let mut j = 0;
+                    while j < n {
+                        if j != i {
+                            let dx = PX[j] - xi;
+                            let dy = PY[j] - yi;
+                            let d2 = dx * dx + dy * dy + e2;
+                            let w = g * MS[j] / (d2 * sqrt(d2));
+                            ax += dx * w;
+                            ay += dy * w;
+                        }
+                        j += 1;
+                    }
+                    AXS[i] = ax;
+                    AYS[i] = ay;
+                    i += 1;
+                }
+            } else {
+                while i < n {
+                    let (ax, ay) = accel_bh(i, g, e2);
+                    AXS[i] = ax;
+                    AYS[i] = ay;
+                    i += 1;
+                }
             }
         }
 
