@@ -3,6 +3,7 @@
 /qt/nbodyqt-test
 /qt/nbody_bench
 /wasm/*.wasm
+/wasm/*.sha384
 /qt/*.o
 /qt/moc_*.cpp
 /qt/*.moc
