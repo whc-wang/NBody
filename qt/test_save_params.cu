@@ -65,7 +65,7 @@ int main() {
   p.fireRU = 41; p.fireRD = 32; p.fireRE = 27;
   p.nucZ = 26; p.nucN = 30; p.nucQ = 3;
   p.latticeSweeps = 5;
-  p.reserved = 0;
+  p.daysFrac = 0;
   sim::set_save_params(p);
   sim::sim_set_days(7);
 
@@ -162,6 +162,42 @@ int main() {
   {
     auto b = bytes; b.pop_back();
     if (badCase(b, "truncated bodies accepted")) return 1;
+  }
+  {
+    auto b = bytes;
+    sim::PhysicsParams q; memcpy(&q, b.data() + 20, sizeof(q));
+    q.daysFrac = 999999; memcpy(b.data() + 20, &q, sizeof(q));
+    if (badCase(b, "invalid daysFrac accepted")) return 1;
+  }
+
+  // 小数天数往返: 旧版截断为整数天永久丢失小数; 现用 daysFrac 微天无损恢复
+  {
+    sim::clear();
+    sim::set_save_params(p);
+    sim::sim_set_days(2.375);
+    FILE* ff = tmpfile();
+    if (!ff) return fail("tmpfile frac days");
+    if (sim::save_state(ff) != 2) return fail("frac save ret");
+    auto fb = readAll(ff); fclose(ff);
+    int hdrDays = 0; memcpy(&hdrDays, fb.data() + 8, 4);
+    sim::PhysicsParams q; memcpy(&q, fb.data() + 20, sizeof(q));
+    if (hdrDays != 2 || q.daysFrac != 375000) return fail("frac storage");
+    FILE* fl = memFile(fb);
+    if (!fl) return fail("tmpfile frac load");
+    if (sim::load_state(fl) < 0) return fail("frac load failed");
+    fclose(fl);
+    if (std::fabs(sim::loaded_days() - 2.375) > 2e-6) return fail("frac days restore");
+    // 负数舍入 (2.375 -> 2; 1.8 -> 2 + frac -200000) 也须精确
+    sim::sim_set_days(1.8);
+    FILE* f2 = tmpfile(); if (!f2) return fail("tmpfile frac2");
+    if (sim::save_state(f2) != 2) return fail("frac2 save ret");
+    auto fb2 = readAll(f2); fclose(f2);
+    memcpy(&hdrDays, fb2.data() + 8, 4); memcpy(&q, fb2.data() + 20, sizeof(q));
+    if (hdrDays != 2 || q.daysFrac != -200000) return fail("frac2 storage");
+    FILE* f2l = memFile(fb2); if (!f2l) return fail("tmpfile frac2 load");
+    if (sim::load_state(f2l) < 0) return fail("frac2 load failed");
+    fclose(f2l);
+    if (std::fabs(sim::loaded_days() - 1.8) > 2e-6) return fail("frac2 days restore");
   }
 
   // 空状态存档仍带参数块

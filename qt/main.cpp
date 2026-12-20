@@ -1764,7 +1764,7 @@ static float g_benchZoom = 1.f;
 // 保存一行日志: SAVE <目标> ok/FAILED n=<天体数> days=<模拟天数> bytes=<字节>
 // fromUi: GUI 按钮触发 — 忽略 --stdout (二进制不能喷终端), 并刷新统计标签反馈
 static void do_save(const char* path, bool fromUi = false) {
-  sim::sim_set_days((int)lround(g_simDays));
+  sim::sim_set_days(g_simDays);
   if (g_P) {
     // 选中物理参数随 NBSV v4 存档写入 (读档时恢复; test 含粒子模式/作用强度/发射/核/格点参数)
     sim::PhysicsParams pp = sim::default_physics_params();
@@ -1827,7 +1827,7 @@ static void do_save(const char* path, bool fromUi = false) {
 static void do_load(FILE* fp, const char* srcDesc) {
   int days = sim::load_state(fp);
   if (days < 0) { fprintf(stderr, "LOAD %s FAILED (bad format)\n", srcDesc); fflush(stderr); return; }
-  g_simDays = days;
+  g_simDays = sim::loaded_days();   // 恢复精确小数天 (v4 daysFrac; v1 整数)
   if (sim::last_load_had_params() && g_applyLoadedParams) g_applyLoadedParams(sim::loaded_params());
   fprintf(stderr, "LOAD %s ok n=%d days=%d params=%s\n", srcDesc, sim::count(), days,
           sim::last_load_had_params() ? "restored" : "legacy-keep-current");

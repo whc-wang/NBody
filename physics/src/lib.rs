@@ -13,7 +13,7 @@ use core::panic::PanicInfo;
 // WASM 中 panic 用 unreachable trap 终止 (浏览器抛 RuntimeError), 而不是静默死循环挂起
 #[panic_handler]
 fn ph(_info: &PanicInfo) -> ! {
-    unsafe { core::arch::wasm32::unreachable() }
+    core::arch::wasm32::unreachable()
 }
 
 const CAP: usize = 8192; // 最大天体数
@@ -104,32 +104,32 @@ pub extern "C" fn count() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn px_ptr() -> *const f32 {
-    unsafe { &raw const PX as *const f32 }
+    &raw const PX as *const f32
 }
 
 #[no_mangle]
 pub extern "C" fn py_ptr() -> *const f32 {
-    unsafe { &raw const PY as *const f32 }
+    &raw const PY as *const f32
 }
 
 #[no_mangle]
 pub extern "C" fn vx_ptr() -> *const f32 {
-    unsafe { &raw const VX as *const f32 }
+    &raw const VX as *const f32
 }
 
 #[no_mangle]
 pub extern "C" fn vy_ptr() -> *const f32 {
-    unsafe { &raw const VY as *const f32 }
+    &raw const VY as *const f32
 }
 
 #[no_mangle]
 pub extern "C" fn ms_ptr() -> *const f32 {
-    unsafe { &raw const MS as *const f32 }
+    &raw const MS as *const f32
 }
 
 #[no_mangle]
 pub extern "C" fn pb_ptr() -> *const f32 {
-    unsafe { &raw const PB as *const f32 }
+    &raw const PB as *const f32
 }
 
 #[no_mangle]
@@ -276,7 +276,9 @@ unsafe fn morton_sort(n: usize) {
     let mut pass = 0;
     while pass < 4 {
         let shift = pass * 8;
-        for c in RCNT.iter_mut() { *c = 0; }
+        // 直接下标写静态数组, 避免对 static mut 建 &mut 引用 (Rust 2024 static_mut_refs UB 风险)
+        let mut c = 0usize;
+        while c < 256 { RCNT[c] = 0; c += 1; }
         let mut i = 0;
         while i < n {
             let idx = if from_a { SORD[i] } else { SORD2[i] };
@@ -427,9 +429,8 @@ unsafe fn build_tree() {
 unsafe fn accel_bh(i: usize, g: f32, e2: f32) -> (f32, f32) {
     let xi = PX[i];
     let yi = PY[i];
-    let mut sp = 0usize;
     TSTACK[0] = 0;
-    sp = 1;
+    let mut sp = 1usize;
     let mut ax = 0.0;
     let mut ay = 0.0;
     while sp > 0 {

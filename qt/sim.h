@@ -84,7 +84,7 @@ float rho();
 constexpr int PHYS_FLAG_AUTOSPEED   = 1 << 0;   // P.autoSpeed 自动限速
 constexpr int PHYS_FLAG_LIGHTMERGE  = 1 << 1;   // 轻粒子也合并
 constexpr int PHYS_FLAG_CLOUDMULTI  = 1 << 2;   // 星云多团模式
-constexpr int PHYS_FLAG_PARTICLEMODE= 1 << 3;   // test: 微观粒子物理模式 (sim::set_particle_mode)
+constexpr int PHYS_FLAG_PARTICLEMODE= 1 << 3;   // test 分支: 微观粒子物理模式标志 (main 无此模式，仅保留元数据兼容位)
 constexpr int PHYS_FLAG_FIRECLUSTER = 1 << 4;   // test: 右键发射粒子团
 constexpr int PHYS_FLAG_NUCANTI     = 1 << 5;   // test: 反物质放置
 constexpr int PHYS_FLAG_LATTICEMODE = 1 << 6;   // test: 显示 SU(2) 格点规范场
@@ -111,7 +111,9 @@ struct PhysicsParams {
   int fireCount, fireRU, fireRD, fireRE;
   int nucZ, nucN, nucQ;
   int latticeSweeps;
-  int reserved;        // 保留 (写 0)
+  // NBSV v4 兼容槽位 (旧称 reserved): 天数小数部分，单位 1e-6 天 (四舍五入，范围 ±500000)。
+  // 头部 int32 days 仍为最近整数天；读档 exact = days + daysFrac*1e-6；旧档为 0。
+  int daysFrac;
 };
 static_assert(sizeof(PhysicsParams) == 128, "NBSV v4 物理参数块固定 128 字节");
 
@@ -126,8 +128,9 @@ bool last_load_had_params();                      // 最近一次读档是否带
 //   v4: 魔数 NBSV + int32 版本=4 + int32 天数 + int32 bodyStride + int32 metaSize
 //       + metaSize 字节 PhysicsParams(128B) + n×bodyStride 天体记录
 //       main bodyStride=20 (5 float); test bodyStride=32 (含 3D/种类/色荷等)
-// 返回写入/读出的天数, 失败返回 -1
-void sim_set_days(int days);   // 主机侧把模拟天数喂给存档层
+// 返回写入/读出的整数天数 (兼容旧接口), 失败返回 -1; 精确天数用 loaded_days()
+void sim_set_days(double days);   // 主机侧把模拟天数 (可带小数) 喂给存档层
+double loaded_days();             // 最近一次成功读档恢复的精确天数 (v4 含小数, v1 为整数)
 int save_state(FILE* fp);
 int load_state(FILE* fp);
 // 最近一次 save_state 实际写出的字节数 (含 v4 头+参数块 =148B 或 v1 头 12B; 失败为 0)

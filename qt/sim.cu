@@ -1683,19 +1683,22 @@ void merge_once() { merge(); }
 
 // ---------------- 二进制存档 ----------------
 // 布局 (小端):
-//   v1/v2/v3: "NBSV" | int32 版本(1/2/3) | int32 天数 | n×strid(20/24/32) 旧 test 存档
+//   v1/v2/v3: "NBSV" | int32 版本(1/2/3) | int32 天数 | n×stride(20/24/32) 旧 test 存档
 //   v4: "NBSV" | int32 版本=4 | int32 天数 | int32 bodyStride | int32 metaSize
 //       | PhysicsParams(128B) | n×bodyStride
 //   test bodyStride=32: (x,y,z,vx,vy,vz,m float32 + species int32); 另可读 main v4 stride=20
-// 天数由主机侧维护, 经 days_hint 传入以便存档记录
-static int g_days_hint = 0;
+// 天数由主机侧维护, 经 sim_set_days(double) 传入; 整数天写头部 days,
+// 小数部分写 PhysicsParams.daysFrac (微天, 兼容旧 v4 reserved 槽位)，读档无损恢复。
+static double g_daysValue = 0.0;
+static double g_loadedDays = 0.0;
 static long long g_lastSaveBytes = 0;
 static PhysicsParams g_saveParams{};
 static bool g_saveParamsSet = false;
 static PhysicsParams g_loadedParams{};
 static bool g_loadHadParams = false;
 
-void sim_set_days(int d) { g_days_hint = d; }
+void sim_set_days(double d) { g_daysValue = (std::isfinite(d) && d >= 0.0) ? d : 0.0; }
+double loaded_days() { return g_loadedDays; }
 long long last_save_bytes() { return g_lastSaveBytes; }
 
 PhysicsParams default_physics_params() {
@@ -1708,7 +1711,7 @@ PhysicsParams default_physics_params() {
   p.cloudCount = 200; p.nebulaN = 6000; p.universeN = 20000;
   p.particleN = 400; p.fireSpecies = 0; p.fireCount = 60;
   p.fireRU = 45; p.fireRD = 30; p.fireRE = 25;
-  p.nucZ = 6; p.nucN = 6; p.nucQ = 0; p.latticeSweeps = 2; p.reserved = 0;
+  p.nucZ = 6; p.nucN = 6; p.nucQ = 0; p.latticeSweeps = 2; p.daysFrac = 0;
   return p;
 }
 void set_save_params(const PhysicsParams& p) { g_saveParams = p; g_saveParamsSet = true; }
@@ -1735,6 +1738,7 @@ static bool valid_physics_params(const PhysicsParams& p) {
   if (p.nucZ < 1 || p.nucZ > 118 || p.nucN < 0 || p.nucN > 300 ||
       p.nucQ < -10 || p.nucQ > 118) return false;
   if (p.latticeSweeps < 1 || p.latticeSweeps > 1000) return false;
+  if (p.daysFrac < -500000 || p.daysFrac > 500000) return false;
   return true;
 }
 
@@ -1748,10 +1752,14 @@ int save_state(FILE* fp) {
   }
   if (g_particleMode) pp.flags |= PHYS_FLAG_PARTICLEMODE;
   else pp.flags &= ~PHYS_FLAG_PARTICLEMODE;
-  pp.reserved = 0;
+  // 把精确天数拆成 整数天(头) + 微天小数(参数块兼容槽位)
+  int days = (int)floor(g_daysValue + 0.5);
+  pp.daysFrac = (int)lround((g_daysValue - (double)days) * 1e6);
+  if (pp.daysFrac < -500000) pp.daysFrac = -500000;
+  if (pp.daysFrac > 500000) pp.daysFrac = 500000;
   if (!valid_physics_params(pp)) return -1;
   char magic[4] = {'N', 'B', 'S', 'V'};
-  int ver = 4, days = g_days_hint, stride = 32, metaBytes = (int)sizeof(PhysicsParams);
+  int ver = 4, stride = 32, metaBytes = (int)sizeof(PhysicsParams);
   if (fwrite(magic, 1, 4, fp) != 4) return -1;
   if (fwrite(&ver, 4, 1, fp) != 1) return -1;
   if (fwrite(&days, 4, 1, fp) != 1) return -1;
@@ -1794,6 +1802,7 @@ int load_state(FILE* fp) {
   int bodyKind = 3;   // 1: 2D 20B, 2: 2D24(sp), 3: 3D32(sp)
   PhysicsParams pp{};
   bool hadParams = false;
+  double exactDays = (double)days;
   if (ver == 1) { stride = 20; bodyKind = 1; }
   else if (ver == 2) { stride = 24; bodyKind = 2; }
   else if (ver == 3) { stride = 32; bodyKind = 3; }
@@ -1806,6 +1815,7 @@ int load_state(FILE* fp) {
     if (!valid_physics_params(pp)) return -1;
     stride = st;
     bodyKind = (st == 32) ? 3 : 1;
+    exactDays = (double)days + (double)pp.daysFrac * 1e-6;
     hadParams = true;
   } else return -1;
   long cur = ftell(fp);
@@ -1827,7 +1837,7 @@ int load_state(FILE* fp) {
       g_loadHadParams = false;
     }
   };
-  if (n == 0) { g_n = 0; g_days_hint = days; g_treeValid = false; applyParams(); return days; }
+  if (n == 0) { g_n = 0; g_daysValue = exactDays; g_loadedDays = exactDays; g_treeValid = false; applyParams(); return days; }
   if (n > g_maxN) return -1;
   std::vector<char> rec((size_t)n * stride);
   if (fread(rec.data(), 1, (size_t)n * stride, fp) != (size_t)n * stride) return -1;
@@ -1866,7 +1876,7 @@ int load_state(FILE* fp) {
   g_heavyCount = 0;
   for (int i = 0; i < n; i++) if (ms[i] >= LIGHT_MASS) g_heavyCount++;
   g_n = n;
-  g_days_hint = days;
+  g_daysValue = exactDays; g_loadedDays = exactDays;
   g_treeValid = false;   // 读档替换了全部状态
   applyParams();
   return days;

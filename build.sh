@@ -9,6 +9,6 @@ if [[ -z "$RUSTUP" && -x "$HOME/.cargo/bin/rustup" ]]; then RUSTUP="$HOME/.cargo
 if [[ -z "$RUSTUP" ]]; then echo 'error: rustup not found (set RUSTUP=/path/to/rustup)' >&2; exit 1; fi
 "$RUSTUP" run stable rustc --edition 2021 --crate-type cdylib \
   --target wasm32-unknown-unknown \
-  -C opt-level=3 -C panic=abort -C strip=debuginfo \
+  -C opt-level=3 -C panic=abort -C strip=debuginfo -D warnings \
   -o wasm/nbody.wasm physics/src/lib.rs
 echo "OK: wasm/nbody.wasm ($(stat -c%s wasm/nbody.wasm) bytes)"
