@@ -201,10 +201,24 @@ gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
 /* ================= WASM 物理引擎 ================= */
 let W = null;          // wasm 导出
 let px, py, ms, pb;    // 内存视图
+async function fetchVerifiedWasm() {
+  const res = await fetch('wasm/nbody.wasm', { credentials: 'same-origin', cache: 'no-store' });
+  if (!res.ok) throw new Error(`wasm HTTP ${res.status}`);
+  const buf = await res.arrayBuffer();
+  // SHA-384 完整性清单由 build.sh 同步生成 wasm/nbody.wasm.sha384; 公网部署可另由 HTTPS/响应头固定
+  const hr = await fetch('wasm/nbody.wasm.sha384', { credentials: 'same-origin', cache: 'no-store' });
+  if (!hr.ok) throw new Error(`sha384 manifest HTTP ${hr.status}`);
+  const expected = (await hr.text()).trim().toLowerCase();
+  if (!/^[0-9a-f]{96}$/.test(expected)) throw new Error('bad sha384 manifest');
+  if (!globalThis.crypto || !crypto.subtle) throw new Error('SubtleCrypto unavailable (use localhost/HTTPS)');
+  const digest = await crypto.subtle.digest('SHA-384', buf);
+  const got = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  if (got !== expected) throw new Error('wasm SHA-384 mismatch');
+  return buf;
+}
 async function loadWasm() {
-  const res = await fetch('wasm/nbody.wasm', { credentials: 'same-origin' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const { instance } = await WebAssembly.instantiateStreaming(res);
+  const buf = await fetchVerifiedWasm();
+  const { instance } = await WebAssembly.instantiate(buf, {});
   const e = instance.exports;
   const mem = e.memory.buffer;
   W = e;
