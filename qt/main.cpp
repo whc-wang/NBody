@@ -367,6 +367,7 @@ static int rhoToSlider(float r) { return (int)lroundf(logf(std::max(RHO_MIN, r) 
 // 视野缩放: 0.001..5000 对数映射 (跨 500 万倍)
 static constexpr float ZOOM_MIN = 0.001f, ZOOM_MAX = 5000.f;
 static float sliderToZoom(int t) { return ZOOM_MIN * powf(ZOOM_MAX / ZOOM_MIN, t / 100.f); }
+static int zoomToSlider(float z) { return (int)lroundf(logf(std::max(ZOOM_MIN, z) / ZOOM_MIN) / logf(ZOOM_MAX / ZOOM_MIN) * 100.f); }
 
 // 基准模式计时
 struct StageTiming { double physics = 0, fade = 0, body = 0, lines = 0, copyp = 0; long frames = 0; };
@@ -729,7 +730,7 @@ void GLView::applyPreset(int which) {
     }
   } else if (which == 4) {     // 宇宙: 均匀盘 + 哈勃膨胀 + 位移场扰动 → 引力不稳定性成纤成团
     P->eps = 0.06f; P->bound = 1500.f;
-    P->zoom = 0.35f;   // 视野适配宇宙半径 3.0
+    P->zoom = 0.08f;   // 广角视野: 覆盖初始半径 3.0 与后续膨胀 (8s 后 r_max≈17)
     int n = std::max(1000, std::min((int)g_nebulaMax, g_universeN));
     const float R_UNIV = 3.0f;      // 宇宙半径 (世界单位, 适配默认视野)
     const float H = 0.02f;          // 哈勃膨胀分量 (轻微径向)
@@ -1181,7 +1182,7 @@ static void print_help() {
     "  --stdout              把存档内容打印到 stdout 而非写文件\n"
     "  --load-from [file]    从 file 读档; 未指定文件时从 stdin 读\n"
     "\n模拟:\n"
-    "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 (默认 0)\n"
+    "  --preset N            初始预设 0=双星 1=八字三体 2=星团 3=星云 4=宇宙 (默认 0)\n"
     "  --nebula N            星云预设粒子数 1e3~引擎上限 (默认 6000, 支持 1e7 写法)\n"
     "  --universe N          宇宙预设粒子数 1e3~引擎上限 (默认 20000, 与星云独立)\n"
     "  --add N               追加 N 个盘面粒子\n"
@@ -1692,6 +1693,12 @@ int main(int argc, char** argv) {
     sVmCnt->setValue(std::clamp(cloudCountToSlider((float)std::max(10, sp.cloudCount)), 0, 100));
     sVmM->setValue(std::clamp(cloudMassToSlider(std::max(0.1f, sp.cloudMass)), 0, 100));
     sVmR->setValue(std::clamp(cloudDensityToSlider(std::max(0.01f, sp.cloudDensity)), 0, 100));
+    // 宇宙预设需要广角视野 (默认 1.03× 下仅宇宙半径就有 3 世界单位, 载入后看不到粒子)。
+    // 存档未包含相机缩放, 这里按预设恢复其默认视野; 其余预设不动当前缩放。
+    if (preset == 4) {
+      P.zoom = 0.08f;
+      sZoom->setValue(zoomToSlider(P.zoom));   // 同步滑块与标签 (回调会写回量化后的 P.zoom)
+    }
     // 以存档精确值覆盖滑块量化/回调产生的近似值
     P.g = sp.gravity;
     P.eps = sp.softening;
